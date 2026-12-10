@@ -38,7 +38,7 @@ This historical context is an oversimplification, of course. It's possible to us
 example.
 
 In recent years, the cryptography community has moved towards transparency ledgers for important cryptographic designs.
-TLS certificates are now required to be published in a Certificate Transparency ledger. WhatsApp now uses a mechanism
+Certificate Transparency logs make the issuance of TLS certificates publicly auditable. WhatsApp now uses a mechanism
 called [Key Transparency](https://engineering.fb.com/2023/04/13/security/whatsapp-key-transparency/) to secure their
 End-to-End Encryption.
 
@@ -124,31 +124,46 @@ identifiers controlled by their origin server.
 
 ### Message Blocks
 
-This project is built atop an append-only transparency log. Each Protocol Message will be processed and appended to the
-ledger. The Public Key Directory software will maintain a current state of which public keys and auxiliary data are
-currently valid for a given Actor.
+This project is built atop an append-only transparency log. Each accepted Protocol Message will be processed and 
+appended to the ledger. The Public Key Directory software will maintain a current state of which public keys and 
+auxiliary data are currently valid for a given Actor.
 
-Any other machine **MUST** be able to reproduce the same state as the Public Key Directory by replaying the entire 
-message history from the first block to the current one. Any deviation from this behavior is considered an attempted
-attack on the system.
+While the required plaintext attributes remain available, any other machine **MUST** be able to reproduce the same
+Actor mappings, Fireproof flags, and revocation state as the Public Key Directory by replaying the entire message
+history from the first block to the current one.
 
-This means that history is immutable, with one exception: [the ability for the protocol to forget users](#message-attribute-shreddability).
-This is achieved by committing encrypted fields to the Merkle tree, and storing an encryption key on the Public Key
-Directory server until the encryption key's erasure is legally requested.
+Any unexplained deviation from this behavior is considered an attempted attack on the system. Replay verifies state
+transitions subject to the authorization-evidence limitation described in
+[Understanding the role of signatures](#understanding-the-role-of-signatures-at-different-layers-of-the-protocol).
+
+After attribute shredding the append-only ciphertext history remains verifiable. Independent reconstruction of state 
+depends on the availability of the relevant attributes. An unreadable record is unknown state, not evidence that an 
+Actor has never enrolled, migrated, or been revoked. A witness **MUST NOT** attest to complete state reconstruction
+across such a gap. The protocol does not currently define a verifiable state-recovery mechanism for a new witness after
+shredding. Forgetting attributes **MUST NOT** by itself authorize a new self-signed enrollment; servers must retain
+enough state to enforce the enrollment rules or reject operations whose authorization they can no longer determine.
+
+History remains immutable when the protocol [forgets users](#message-attribute-shreddability). This is achieved by 
+committing encrypted fields to the Merkle tree, and storing an encryption key on the Public Key Directory server until
+the encryption key's erasure is legally requested.
 
 Each Protocol Message **MUST** be unique. Public Key Directory servers **MUST** reject any replayed Protocol Message,
 even if it's otherwise valid.
 
 Message uniqueness is enforced through the combination of:
 
-1. **Signature uniqueness**: The `signature` field of each Protocol Message is derived from the message contents,
-   including the `recent-merkle-root` and `message.time` fields. Since the Merkle root changes after each accepted
-   message, and timestamps must be recent, identical signatures indicate replay attempts.
-2. **Merkle root freshness**: The `recent-merkle-root` field **MUST** reference a Merkle root that was valid within
-   a recent time window (see [Recent Merkle Root](#recent-merkle-root-included-in-plaintext-commitments)). Messages
-   referencing stale Merkle roots are rejected.
-3. **Signature deduplication**: Implementations **SHOULD** maintain a short-lived cache of recently accepted message
-   signatures to detect and reject duplicate submissions within the freshness window.
+1. **Message identity**: For ordinary signed Protocol Messages, the replay identifier is SHA-256 of the PAE-encoded
+   signature input defined in [Protocol Signatures](#protocol-signatures), excluding the signature itself and unsigned
+   hints. Implementations **MUST** reject an already accepted identifier. Randomized signing can produce different
+   valid signatures for the same input, so signature comparison alone is insufficient.
+2. **Merkle root freshness**: Where present, `recent-merkle-root` **MUST** satisfy the ledger-position freshness
+   rules in [Recent Merkle Root](#recent-merkle-root-included-in-plaintext-commitments). Timestamp freshness is
+   checked separately; a low-volume log may retain a qualifying root for a long time.
+3. **Deduplication lifetime**: Implementations **MUST** retain accepted replay identifiers for as long as the messages
+   could still satisfy both timestamp and root freshness rules. A cache **MAY** accelerate this check, but cache
+   eviction or restart **MUST NOT** permit replay. Checkpoints use their canonical signed input as the replay identity;
+   third-party revocations use the version and public key being revoked, independently of the token's signature bytes. 
+   This last identifier is a permanent directory-wide revocation marker.
 
 Implementations **SHOULD** provide a distinct error message for when a unique message has already been accepted and
 processed by the system in a very recent period of time. This **MUST** be distinct from an error condition. 
@@ -173,37 +188,58 @@ For example: `pkd-mr-v1:7TwKAbkiKCCQuCpDBV2GbkkkIDfMg2AmG7TMHqXBDJU`
 
 ### Protocol Signatures
 
-Every [Protocol Message](#protocol-messages) will contain a digital signature. Unless otherwise specified, these
-signatures will always be calculated the same way:
+Every ordinary [Protocol Message](#protocol-messages) will contain a digital signature. Unless otherwise specified, 
+these signatures will always be calculated the same way:
 
 Each digital signature will be calculated over the following information (in this order):
 
 1. The value of the top-level `!pkd-context` attribute.
 2. The value of the top-level `action` attribute.
 3. The JSON serialization of the top-level `message` attribute.
-   Object keys **MUST** be sorted in ASCII byte order, and there **MUST** be no duplicate keys.
+   Serialization **MUST** use the canonical JSON encoding defined below.
 4. The value of the top-level `recent-merkle-root` attribute.
+
+For `Checkpoint`, which uses `message.to-validated-root` instead of a top-level `recent-merkle-root`, omit the fourth
+piece and its field-name piece from the PAE input; the first three named pieces are unchanged. The standalone
+`RevokeKeyThirdParty` format carries its signature inside its revocation token and does not use this construction.
 
 To ensure domain separation, we will use [Pre-Authentication Encoding](#preauthencode)
 function, with a tweak: We will insert the top-level key (`!pkd-context`, `action`, `message`, `recent-merkle-root`)
 before each piece.
 
+PAE inputs are octet strings. Field names and string values **MUST** be UTF-8 encoded before PAE; lengths count
+octets, not Unicode characters. The example below uses strings as shorthand for their UTF-8 bytes.
+
 For example, a Python function might look like this:
 
 ```python
 def signPayload(secret_key, payload):
-    payloadToSign = preAuthEncode([
+    pieces = [
         b'!pkd-context',
         payload['!pkd-context'],
         b'action',
         payload['action'],
         b'message',
-        json_stringify(sort_by_key(payload['message'])),
-        b'recent-merkle-root',
-        payload['recent-merkle-root'],
-    ])
+        canonical_json(payload['message']),
+    ]
+    if payload['action'] != 'Checkpoint':
+        pieces.extend([b'recent-merkle-root', payload['recent-merkle-root']])
+    payloadToSign = preAuthEncode(pieces)
     return base64url(crypto_sign(secret_key, payloadToSign))
 ```
+
+`canonical_json(value)` is the UTF-8 encoding produced by the
+[JSON Canonicalization Scheme (RFC 8785)](https://www.rfc-editor.org/rfc/rfc8785.html).
+Implementations **MUST** reject duplicate object names at every nesting level and invalid Unicode before 
+canonicalization. A parser that silently discards duplicate names is insufficient.
+
+Protocol-defined object names are ASCII, for which JCS ordering agrees with ASCII byte ordering. Extension-defined names
+**MUST** also be ASCII.
+
+Strings **MUST NOT** undergo Unicode normalization. Timestamps remain strings. The same canonicalization applies when
+hashing a Protocol Message for the Transparency Log and serializing TOTP signature payloads. 
+
+Whitespace and alternate JSON escape spellings on receipt do not change the canonical bytes.
 
 The `!pkd-context` strings are intended to provide domain separation. 
 
@@ -269,7 +305,7 @@ function PAE(pieces) {
 
 Every time an `AddKey` message is accepted by the Public Key Directory, the PKD will generate a 256-bit random unique
 `key-id` for that public key. This value is not secret or sensitive in any way, and is only used to point to an existing
-public key to reduce the amount of rejected signatures software must publish.
+public key to reduce the number of keys the directory must try when verifying a signature.
 
 Every message except revocations and the first `AddKey` for an Actor **SHOULD** include a `key-id` value.
 Each `key-id` is encoded as an unpadded [base64url](https://datatracker.ietf.org/doc/html/rfc4648#section-5).
@@ -279,12 +315,12 @@ is to prevent accidental misuse (i.e., someone just decoding the public key from
 
 The `key-id` is not covered in the protocol messages being signed. Instead, it is a hint to the signature validation
 software which public key to select when there is more than one option. Their values are totally arbitrary and, aside
-from uniqueness, serve no other purpose.
+from uniqueness, serve no other purpose. These directory-local hints are outside the state reconstructed by witnesses.
+Replay identifies signing keys by their public bytes and signature validity.
 
 ### Revocation Tokens
 
-A revocation token is a compact token that a user can issue at any time to revoke an existing public key. If they issue
-a revocation against their only public key, the Public Key Directory will treat it as a `BurnDown`.
+A revocation token is a compact token that a user can issue at any time to revoke an existing public key. Its effects on active keys and auxiliary data are defined in [third-party revocation validation](#revokekeythirdparty-validation-steps).
 
 Revocation tokens are [base64url](https://datatracker.ietf.org/doc/html/rfc4648#section-5)-encoded strings in the
 following format:
@@ -353,16 +389,14 @@ See [the relevant threat model entry](#attacker-submits-contraband-as-auxiliary-
 
 While the security benefits of a public immutable append-only ledger are enormous, some jurisdictions may rule that an
 Actor ID is in scope of some legislation; e.g., the European Union's Right to be Forgotten (part of the GDPR). The
-introduction of an append-only immutable data ledger is not logically compatible with these laws (which stipulate that
-a person can request their history be deleted on demand).
+introduction of an append-only immutable data ledger raises a technical question: how can the directory honor an
+erasure request without rewriting its history?
 
-Presently, there is no clear legal guidance on how to best navigate this issue. There are untested legal theories, but
-none backed up by case law. Additionally, using a totally anonymous look-up-table introduces the risk of rewritten 
-on-the-fly by the Public Key Directory administrators. This is an unacceptable risk.
+Using a totally anonymous look-up-table introduces the risk of mappings being rewritten on-the-fly by the Public Key 
+Directory administrators. This is an unacceptable risk.
 
 As a best-effort, good faith design decision, we will introduce the technical capability to "shred" Actor IDs and other
-message attributes (which may contain usernames, and usernames are definitely personal data in scope of the *Right
-to be Forgotten*).
+message attributes (which may contain usernames subject to an erasure request).
 
 Consequently, we will add a layer of indirection to the underlying Message storage and Transparency Log integration, 
 for handling sensitive attributes (e.g., Actor ID):
@@ -370,8 +404,8 @@ for handling sensitive attributes (e.g., Actor ID):
 1. Every Message will have a unique 256-bit random key per sensitive attribute. These can be generated client-side or
    provided by the Public Key Directory, so long as the keys never repeat. The Public Key Directory will include a 
    key-generation API endpoint for generating 256-bit keys for this purpose.
-2. Each attribute will be encrypted with the corresponding key from (1), using a committing authenticated encryption mode.
-   The encryption steps are described in [a later section](#message-attribute-encryption-algorithm).
+2. Each attribute will be encrypted with the corresponding key from (1), using a committing authenticated encryption
+   mode. The encryption steps are described in [a later section](#message-attribute-encryption-algorithm).
 
 During insert, of an attribute clients will provide both an encrypted representation of the attributes value in 
 `message.<attribute>`, and disclose the accompanying key in the `symmetric-keys.<attribute>` (outside of `message.`, 
@@ -388,9 +422,9 @@ The keys are not included in the Transparency Log data, but stored alongside the
 
 The decrypted message is also not included in the Transparency Log data.
 
-To satisfy a "right to be forgotten" request, the key for the relevant blocks will be erased. The ciphertext will 
-persist forever, but without the correct key, the contents will be indistinguishable from randomness. Thus, the system
-will irrevocably forget the Actor ID or other message attribute for those records.
+Erasing the attribute key removes the directory's ability to decrypt that field. The ciphertext and its public plaintext
+commitment persist. Someone who already knows or can guess a candidate Actor ID can still check it against the 
+commitment. See [Plaintext Commitment](#plaintext-commitment).
 
 It's important to note that this is not a security feature, it's meant to eliminate a compliance obstacle.
 
@@ -401,17 +435,15 @@ record while still maintaining an immutable history.
 > complexity. For the curious, one of the authors of this specification 
 > [blogged about this topic in depth](https://soatok.blog/2024/11/21/key-transparency-and-the-right-to-be-forgotten/).
 
-It does not guarantee that other clients and servers did not persist the key necessary to comprehend the contents of the
-deleted records, since it's generated client-side, and we cannot control the behavior of client software. However, it 
-does mean that the liability is with those other clients and servers rather than our ledger, and that is sufficient for
-de-risking our use case.
+It does not guarantee that other clients and servers did not persist the plaintext or the key necessary to comprehend
+the contents of the deleted records, since we cannot control the behavior of client software.
 
 ### Timestamps
 
 All timestamps must be a string representing a 64-bit UNIX Timestamp, encoded in base-10. For example, `"1724364843"`.
 
 We choose strings here to allow implementations to parse it as a BigInt (or equivalent) in their respective programming
-language without the JSON parser automatically losing precision for large values (e.g., larger than 2^{53} in 
+language without the JSON parser automatically losing precision for large values (e.g., larger than 2^{53} in
 JavaScript).
 
 Implementations **MUST NOT** truncate UNIX timestamps to 32 bits.
@@ -582,7 +614,7 @@ encryption protocol is key-committing.
 
 #### Attackers seek to leverage plaintext commitment to recover encrypted records whose keys were wiped.
 
-**Status**: Mitigated by design; requires enormous resources to attempt to attack.
+**Status**: Mitigated by design; the cost depends on the number of candidate plaintexts.
 
 At some point in the past, Eugene requested his data be removed from the ledger, and his request was honored by 
 [erasing the key](#encrypting-message-attributes-to-enable-crypto-shredding).
@@ -591,9 +623,9 @@ Later, Troy decides to attempt to recover the plaintext to undermine the privacy
 plaintext commitment to brute force the corresponding plaintext values. Troy's goal is to troll the Public Key Directory
 by convincing regulators that the _Right To Be Forgotten_ request has not been faithfully fulfilled.
 
-This attack is extremely economically expensive to pull off. Each plaintext commitment is defined as a combination of
-[a "recent" Merkle root](#recent-merkle-root-included-in-plaintext-commitments), the attribute name, and the plaintext
-attribute value. This is then hashed with Argon2id, a password hashing function.
+The cost depends on the number of candidates. A single known Actor ID requires one commitment calculation per
+record. Each plaintext commitment is defined as a combination of [a "recent" Merkle root](#recent-merkle-root-included-in-plaintext-commitments),
+the attribute name, and the plaintext attribute value. This is then hashed with Argon2id, a password hashing function.
 
 For example, in order to guess 1 million possible plaintext values per second, Troy would need the computational 
 resources to fill 16 terabytes of memory per second. Due to the use of the Merkle root in determining a salt, as well as
@@ -663,7 +695,7 @@ the Public Key Directory to destroy evidence of their human rights violation. Fo
 launch a [BurnDown then AddKey](#race-condition-between-successful-burndown-and-subsequent-addkey) against Bob, then
 uses social engineering to gain access to Bob's friends to spy on their activity.
 
-If Grace has also enlisted Yvonne to perform the cover-up, this attack will succeed (as currently written).
+If Yvonne cooperates, Grace can conceal the affected plaintext. A [BurnDown](#burndown) remains visible in the log.
 
 However, it is not without risk: [BurnDowns](#burndown) are meant to be noisy, rare Protocol Messages that should
 trigger immediate skepticism for all parties involved. Although they have some legitimate use (i.e., if a user loses
@@ -721,16 +753,14 @@ hijack and issuing a new TLS certificate for her fake Fediverse server.
 
 As the specification is currently written, whether this attack succeeds depends on whether the administrators have 
 enabled TOTP challenge-response authentication with the Fediverse server. If they have, Mallory cannot succeed without
-also compromising the administrators' devices or stealing the TOTP secret through some other mechanism.
+also obtaining a valid, unused one-time password, for example by compromising an administrator's device.
 
 However, Mallory would be obligated to create immutable evidence of her intrusion that she cannot wipe without 
-Yvonne's assistance. See also, [abusing _Right to Be Forgotten_ mechanisms to cover-up intrusions](#hostile-nation-state-seeks-to-abuse-right-to-be-forgotten-mechanisms-to-cover-up-an-unlawful-intrusion).
+Yvonne's assistance. See also, [abusing _Right to Be Forgotten_ mechanisms to cover-up intrusions](#hostile-nation-state-seeks-to-abuse-_right-to-be-forgotten_-mechanisms-to-cover-up-an-unlawful-intrusion).
 
-Mallory cannot, however, issue a `BurnDown` or `AddKey` for a [Fireproof](#fireproof) user. In this sense, the risk to
-the user is mitigated **so long as they use Fireproof**: You cannot `AddKey` a user with at least one trusted public
-key, and you cannot `BurnDown` a fireproof user.
-
-All other Protocol Messages must be signed by the user's secret key, which the Fediverse server **MUST NOT** possess.
+[Fireproof](#fireproof) prevents the reset. While the Actor has an active key, adding a replacement key also
+requires a signature from an active key. The Fediverse instance **MUST NOT** possess the user's secret key.
+Instance compromise and DNS hijacking remain risks wherever the protocol relies on instance authorization.
 
 There may be future mechanisms we can use to prevent compromised servers or DNS hijacks from successfully sending 
 Protocol Messages to the Public Key Directory, but for now we're leaving this risk Open.
@@ -843,14 +873,15 @@ If Bob and Troy share an account by sharing a secret key, Troy can replace that 
 message to insert a new key only know to Troy and sending a `RevokeKey` message which removes the shared key.
 
 Further can Troy send a `Fireproof` message for the shared account and by doing so make it impossible for Bob to regain
-the identity.
+the identity through instance-assisted recovery.
 
 ##### Shared accounts by adding two keys
 
 **Status:** Open / out of scope
 
-If Bob and Troy share an account by adding two keys for one identity in the PKD and Bob and Troy have each one of the keys, it is possible for Troy to send a `RevokeKey` message for Bobs key which is signed by Troys key.
-Further can Troy send a `Fireproof` message, to make it impossible for Bob to regain the identity.
+Bob and Troy share one Actor ID, but each controls a separate key. Troy can sign a `RevokeKey` message with his own
+key to revoke Bob's key. Troy can then send a `Fireproof` message to prevent the instance operator from using
+`BurnDown` to help Bob recover the identity.
 
 #### Timing Side-Channel Attacks
 
@@ -890,8 +921,13 @@ This risk is addressable through:
 * Client-side configuration of witness quorum thresholds
 * Periodic third-party audits of witness independence
 
-The security threshold depends on the number of colluding witnesses. If `k` of `n` witnesses collude, users requiring
-fewer than `n - k + 1` witnesses for verification remain protected.
+Let `n` be the number of distinct witnesses in a fixed trusted witness set, `k` the maximum number that may collude,
+and `q` the required number of distinct witness signatures. Requiring at least one honest signer needs `q > k`.
+Preventing two accepted conflicting histories through honest quorum intersection needs `2q > n + k`.
+An honest witness **MUST** persist its last validated (log URL, size, root) and sign only a head that equals or
+extends it. This applies across restarts. Availability despite `k` witnesses withholding signatures additionally needs
+`q <= n - k`. These conditions are different guarantees; merely increasing the advertised witness count does not
+establish them. They assume a common trusted witness set, rather than independently chosen or attacker-provided sets.
 
 #### DNS Rebinding Attacks
 
@@ -941,7 +977,8 @@ replay it for their intended victims. However, this is partially mitigated becau
 
 > [!NOTE]
 > In this threat, we consider [**Xander**](#actors) as the attacker. If **Xander** and **Yvonne** are in cahoots, the
-> mitigations do not apply, but the attack is detectable by transparency log auditors.
+> mitigations do not apply, and auditors can observe the resulting reset. The log omits TOTP enrollment and verification
+> evidence, so auditors cannot establish whether the PKD enforced an enrolled OTP.
 >
 > It is important that the Public Key Directory operators (Yvonne) and Fediverse instance operators (Alice, Carol, and
 > Richard) be disinterested parties.
@@ -961,9 +998,10 @@ intended for independent third-party security researchers to disarm compromised 
 At this point, Dave's set of trusted keys is now empty. Fireproof status is preserved, but there are no acceptable 
 keys for Dave. At this point, the colluding malicious duo (Henry and Richard) has two options available to them:
 
-1. If the PKD spec is updated to allow re-enrollment at this point, they can enroll an `AddKey` with a public key
-   controlled by the attackers, thereby allowing Dave to be impersonated.
-2. With or without that update, Richard may silently refuse to sign/forward protocol messages from Dave, thereby
+1. As specified by `AddKey`, revocation of the last active key permits a fresh self-signed enrollment. They can
+   therefore enroll a new attacker-controlled key through the hostile instance, allowing Dave to be impersonated.
+   Preserving Fireproof status does not prevent this: Fireproof only prevents `BurnDown`.
+2. Richard may silently refuse to sign/forward protocol messages from Dave, thereby
    locking him out of the Public Key Directory.
 
 This is a contrived scenario, but it is considered an open risk: If you compromise one of a user's secret keys, you are
@@ -1006,8 +1044,8 @@ Troy shortly after comes out with a similar claim and all of their friends as we
 Alice cannot prove that the keys originated from any of them, so this is Alice's word against theirs.
 This can erode the trust of Alice's user base and might convince them to migrate to another instance.
 
-This attack can not be prevented by design as long as "[Instance administrator attempts to enroll a new public key for a previously enrolled user.](#instance-administrator-attempts-to-enroll-a-new-public-key-for-a-previously-enrolled-user)" is possible.
-But such a scenario cannot happen regularly without being suspicious.
+This attack can not be prevented by design as long as "[Instance administrator enrolls a public key on behalf of an un-enrolled user.](#instance-administrator-enrolls-a-public-key-on-behalf-of-an-un-enrolled-user)"
+is possible. But such a scenario cannot happen regularly without being suspicious.
 
 Troy's motivation might be to just annoy Alice once and to discredit her.
 Grace could use this to guide a specific user or group of users onto her instance, especially if it is combined with a pro Grace campaign.
@@ -1016,9 +1054,10 @@ Alice could try to mitigate this by asking users who have not send an `AddKey` t
 This tries to push the responsibility on to the users, but this might not be very effective.
 Troy and Grace can always push back on this and ask why it should be their responsibility, since they did not want this feature.
 
-Alice could alternatively mandate that all users have to send an `AddKey` and that the users should verify the added key.
-This is a single action for each user and after the first `AddKey` all other actions require the matching secret key.
-This solves the problem for Alice, because all users who have added and verified their key, can verify Alice's actions.
+Alice could alternatively mandate that all users have to send an `AddKey` and that the users should verify the added 
+key. This is a single action for each user and while that key is the only active key, adding another requires a 
+signature from it. Users who have added and verified their key then have a known starting point for checking later 
+changes.
 
 ## Protocol Messages
 
@@ -1086,11 +1125,12 @@ norm:
 
 An `AddKey` message associated with an Actor is intended to associate a new Public Key to this actor.
 
-The first `AddKey` for any given Actor **MUST** be self-signed by the same public key being added. Every subsequent
-`AddKey` must be signed by an existing, non-revoked public key. 
+The first `AddKey` for any given Actor **MUST** be self-signed by the same public key being added. While that Actor has
+active keys, every subsequent `AddKey` must be signed by an existing, non-revoked public key.
 
 Self-signing is not permitted for any `AddKey` while a valid public key exists for this user. A successful `BurnDown`,
-or `RevokeKeyThirdParty` of their last public key, permits another self-signed `AddKey`.
+or `RevokeKeyThirdParty` of their last public key, permits another self-signed `AddKey`. The old Actor ID may also
+enroll again after a successful [MoveIdentity](#moveidentity).
 
 The first `AddKey` will not have a `key-id` outside of the message.  Every subsequent `AddKey` for a given Actor 
 **SHOULD** have a `key-id`.
@@ -1119,16 +1159,17 @@ validating an `AddKey` message are as follows:
 1. Using `symmetric-keys.actor`, decrypt `message.actor` to obtain the Actor ID. If the decryption fails, return an
    error status.
 2. Using `symmetric-keys.public-key`, decrypt `message.public-key`. If the decryption fails, return an error status.
-3. If there are no other public keys for the provided Actor, use the given public key (it is self-signed) and go to
-   step 5. If the signature is invalid, return an error status.
-4. Otherwise, if the `key-id` is provided, select this public key for the given Actor. If there is no public key for
-   this Actor with a matching `key-id`, return an error status.
-5. Verify the `actor` field from [the ActivityPub message](#wire-format-for-protocol-messages) equals `message.actor`
-   from the Protocol Message. If they are not identical, return an error status.
-6. If a `key-id` was not provided, perform step 7 for each valid and trusted public key for this Actor until one
-   succeeds. If none of them do, return an error status.
-7. Validate the message signature for the given public key.
-8. If the signature is valid in step 7, process the message.
+3. Verify that the authenticated ActivityPub actor equals the decrypted Actor ID. If not, reject.
+4. If the Actor has no active public keys, verify the Protocol Message signature using the public key being added.
+   If it is invalid, reject. Otherwise proceed directly to step 7; do not search for an existing signing key.
+5. Otherwise, if `key-id` is provided, select the matching active public key belonging to this Actor. If none
+   exists, reject. Verify the Protocol Message signature using that key; if invalid, reject.
+6. If the Actor has active keys and `key-id` is absent, try its active public keys until a Protocol Message
+   signature verifies. If none verifies, reject.
+7. Reject a public key with a directory-wide third-party revocation marker, including during self-signed enrollment.
+   Also reject keys already active or previously revoked for this Actor.
+8. Accept the message and add the key. Validation and insertion **MUST** be serialized atomically with other
+   state transitions for this Actor and global revocations of this key.
 
 ### RevokeKey
 
@@ -1145,7 +1186,7 @@ used to sign the `RevokeKey` cannot be the same as the key being revoked.
 > unrecoverable except via [BurnDown](#burndown) (if not [Fireproof](#fireproof)). The PKD **MUST** reject any
 > `RevokeKey` message that would leave an Actor with zero valid keys.
 
-See [BurnDown](#burndown) for clearing all keys and starting over (unless [Fireproof](#fireproof) was ever issued).
+See [BurnDown](#burndown) for clearing all keys and starting over (unless [Fireproof](#fireproof) is currently enabled).
 
 #### RevokeKey Attributes
 
@@ -1175,12 +1216,22 @@ validating an `RevokeKey` message are as follows:
    key for this Actor with a matching `key-id`, return an error status.
 6. If a `key-id` was not provided, perform step 7 for each valid and trusted public key for this Actor until one
    succeeds. If none of them do, return an error status.
-7. Validate the message signature for the given public key.
-8. If the signature is valid in step 7, process the message.
+7. Validate the message signature for the given public key. Reject unless the signing key is active for this Actor
+   and differs from the public key being revoked.
+8. Reject unless the target public key is active for this Actor and at least one other active public key will remain.
+9. If all checks succeed, revoke the target key. The checks and state transition **MUST** be atomic with respect to
+   all other changes to this Actor, including concurrent revocations.
 
 ### MoveIdentity
 
-This moves all the mappings from the old Actor ID to the new Actor ID.
+This moves all the mappings from the old Actor ID to the new Actor ID. The move applies within one PKD.
+Each PKD maintaining the source identity processes the move independently. Acceptance at one PKD does not imply
+acceptance at another.
+
+On acceptance, implementations **MUST** atomically transfer the active keys, active auxiliary data, and current
+Fireproof status to the destination, preserving key IDs and revocation history. The old Actor ID then has no
+active mappings and can enroll again under the ordinary [`AddKey`](#addkey) rules. The log retains the original
+records and the move. Global third-party key revocation still applies to moved keys.
 
 The message **MUST** be signed by a valid secret key for the `old-actor`, whereas the HTTP Signature **MUST** come from
 the new Fediverse Server instance. This grants users the ability to move their identity to a new instance, provided they
@@ -1197,7 +1248,9 @@ can successfully authenticate to the new instance.
 > signatures enables identity theft where an attacker with control of either the old or new instance (but not both)
 > could hijack the identity migration.
 
-This message **MUST** be rejected if there are existing public keys for the target `new-actor`.
+The PKD **MUST** reject a move to the same Actor ID or to a destination that already has keys, auxiliary data, Fireproof
+enabled, or revocation state of its own. These checks **MUST** occur in the same transaction as the transfer. A past 
+move away from the destination does not by itself prevent a move back.
 
 #### MoveIdentity Attributes
 
@@ -1250,7 +1303,8 @@ will fail to validate.)
 Where `BurnDown` resets the state for a given Actor to allow account recovery, `Fireproof` opts out of this recovery
 mechanism entirely. See [the relevant Security Considerations section](#revocation-and-account-recovery).
 
-This message **MAY** be sent out-of-band to the Public Key Directory without the Fediverse server's involvement.
+Like other ordinary Protocol Messages, this message **MUST** pass through the Fediverse server with a valid HTTP
+Message Signature. Only `RevokeKeyThirdParty` bypasses that requirement.
 
 BurnDown support is optional. Public Key Directory servers will announce its support via [the /api/info](#get-apiinfo)
 endpoint.
@@ -1431,8 +1485,8 @@ The three special case Protocol Message types are:
 * [Checkpoint](#checkpoint) - Performs no real operation, only serves to cross-commit the latest Merkle Root from one
   Public Key Directory to another.
 * [RevokeKeyThirdParty](#revokekeythirdparty) - These immediately revoke the public key. Useful for security researchers
-  that identify leaked secret keys. Neither the clients nor instance cannot censor these from the Public Key Directory.
-  To that end, you can submit them directly via HTTP to the Public Key Directory.
+  that identify leaked secret keys. Submission does not require the cooperation of the client or instance. To that end,
+  you can submit them directly via HTTP to the Public Key Directory.
 
 ### BurnDown
 
@@ -1470,26 +1524,25 @@ This allows a user to issue a self-signed `AddKey` and start over.
 #### BurnDown Validation Steps
 
 After validating that the Protocol Message originated from the expected Fediverse Server (via a valid HTTP Message
-Signature from the [request to the appropriate HTTP endpoint](#post-apiburndown), the specific rules for validating an
+Signature from the [request to the appropriate HTTP endpoint](#post-apiburndown)), the specific rules for validating a
 `BurnDown` message are as follows:
 
 1.  Using `symmetric-keys.actor`, decrypt `message.actor` to obtain the Actor ID. If the decryption fails, return an
     error status.
 2.  If there is no prior Protocol Message with a plaintext Actor ID that matches the decrypted `message.actor`, abort.
-3.  Verify the `actor` field from [the ActivityPub message](#wire-format-for-protocol-messages) equals
-    `message.operator` from the Protocol Message. If they are not identical, return an error status.
-4.  If this actor is [fireproof](#fireproof), abort.
-5.  If the instance has previously enrolled a TOTP secret to this Fediverse server, verify that the `otp` field (which
-    is now required) is a correct [TOTP challenge](#totp).
-6.  Using `symmetric-keys.operator`, decrypt `message.operator` to obtain the Actor ID for the Operator. If the
+3.  Using `symmetric-keys.operator`, decrypt `message.operator` to obtain the Actor ID for the Operator. If the
     decryption fails, return an error status.
-7.  If the `key-id` is provided, select this public key for the Actor (Operator) and proceed to step 10. If there is no
-    public key for this Actor with a matching `key-id`, return an error status.
-8.  If a `key-id` was not provided, perform step 10 for each valid and trusted public key for this Actor (Operator)
-    until one succeeds. If none of them do, return an error status.
-9.  Check that the domain of `operator` and `actor` match. If they do not, abort.
-10. Validate the message signature for the given public key.
-11. If the signature is valid in step 10, process the message.
+4.  Verify that the outer plaintext wrapper's `actor` equals the decrypted operator Actor ID and that the HTTP
+    Message Signature authenticates that operator. This endpoint does not use an ActivityPub envelope.
+5.  Check that the HTTPS origins (scheme, hostname, and effective port) of the operator and target Actor IDs match.
+    If they do not, reject.
+6.  If the target Actor is [fireproof](#fireproof), reject.
+7.  If `key-id` is provided, select the matching active public key belonging to the operator and verify the Protocol
+    Message signature with it. If no such key exists or the signature is invalid, reject.
+8.  Otherwise, try the operator's active public keys until a Protocol Message signature verifies. If none does, reject.
+9.  If the instance has enrolled a TOTP secret with this PKD, require and verify `otp`. Reject an invalid or reused
+    code. Consume a valid code atomically with acceptance of the message.
+10. Accept the message and perform the reset atomically. No key-selection branch may skip steps 4 through 6.
 
 > [!IMPORTANT]
 > **Atomicity Requirement**: When a `BurnDown` Protocol Message is accepted (i.e., the actor **MUST NOT** be Fireproof),
@@ -1526,7 +1579,6 @@ Checkpoint messages are purely informational, and only serve to cross-commit Mer
 so that a specific Merkle root can be verified to exist within a point in time with respect to other ledgers' Merkle
 roots.
 
-
 #### Checkpoint Attributes
 
 * `action` -- **string (Action Type)** (required): Must be set to `Checkpoint`.
@@ -1559,17 +1611,16 @@ This is a special message type in two ways:
 1. It can bypass the Fediverse server entirely, and be submitted directly to the Public Key Directory.
 2. It can be issued by an unrelated third party.
 
-If the user doesn't possess any other public keys, this message bypasses the usual `RevokeKey` restriction where the
-user continue to must have a valid public key. Instead, the Actor will be treated as if they ran a successful
-`BurnDown`, and allows them to start over with an `AddKey`.
+If an Actor loses their last active key, they may enroll a fresh key under the self-signed `AddKey` rules.
 
 Since you need the secret key to generate the revocation token for a given public key, `Fireproof` does not prevent
 third parties from revoking public keys.
 
-This does not cancel out a previous `Fireproof` status. Future `BurnDown` messages may fail.
+This does not cancel out a previous `Fireproof` status. Future `BurnDown` messages are rejected while the Actor is 
+Fireproof.
 
-Because the contents of this revocation token are signed, no `signature` is needed outside the `message` map. Nor is any
-`key-id`.
+Because the contents of this revocation token are signed, no `signature` is needed outside the revocation token. Nor is 
+any `key-id`.
 
 #### RevokeKeyThirdParty Attributes
 
@@ -1583,9 +1634,15 @@ of any Fediverse instances.
 
 1. Decode the revocation token from base64url.
 2. Split the revocation token into `version`, `REVOCATION_CONSTANT`, `public_key`, and `signature`
+   using the exact lengths for that version. Reject malformed encodings, unsupported versions, an incorrect
+   `REVOCATION_CONSTANT`, invalid public keys, or trailing bytes before attempting any state change.
 3. Validate signature for  `version || REVOCATION_CONSTANT || public_key`, using `public_key`.
-4. If the signature is valid in step 3, revoke this public key for all Actors that share it.
-   (In practice, this **SHOULD** only be one, but if that's ever not the case, we revoke them all here.)
+4. Reject an invalid signature. For a valid token, atomically record a permanent revocation marker keyed by
+   (token version, raw public key) and revoke every active mapping for that key across this directory.
+   Record the marker even if the key has never been enrolled. A duplicate performs no transition and adds no entry.
+5. For each Actor who lost their last active key in this transition, revoke all their active auxiliary data.
+   Actors retaining an active key keep their auxiliary data. Preserve Fireproof status.
+   Perform these updates in the same transaction as the marker and log entry.
 
 ## The Federated Public Key Directory
 
@@ -1648,9 +1705,8 @@ See [Wire Format for Protocol Messages](#wire-format-for-protocol-messages) for 
 
 #### Protocol Message Decryption
 
-If `encrypted-message` was provided by the HTTP request, after verifying the HTTP Signature, decode this value from
-encoded with unpadded [base64url](https://datatracker.ietf.org/doc/html/rfc4648#section-5) then attempt to decrypt it.
-Ensure the AAD parameter is set to the Server Encapsulation Key Identifier.
+If the request includes `encrypted-message`, verify the HTTP Message Signature and then decode the
+[HPKE wire value](#ciphertext-encoding). Decrypt using the Server Encapsulation Key Identifier as AAD.
 
 Decryption failures count as rejections and incur a [rate-limiting penalty](#rate-limiting-bad-requests).
 
@@ -1663,6 +1719,10 @@ Protocol Message signature and exists solely for length hiding.
 
 #### HPKE Configuration
 
+Protocol Message encryption **MUST** use HPKE Base mode (`mode_base`, `0x00`) with a fresh encapsulation and a new
+sender context for each message. Exactly one `Seal` operation is performed per context, at sequence number zero.
+PSK and authenticated HPKE modes are not used; Protocol Message signatures supply sender authentication.
+
 The `info` parameter **MUST** always be set to the UTF-8 string, `fedi-e2ee/public-key-directory:v1:protocol-message`.
 
 The `aad` parameter will be set to the Server Encapsulation Key Identifier. This is calculated using HMAC, with the
@@ -1673,8 +1733,18 @@ The purpose of these configurations is domain separation.
 
 #### Ciphertext Encoding
 
-When a Protocol Message is encrypted with HPKE, the resulting ciphertext **MUST** be base64url-encoded. This encoded
-string **MUST** be prefixed with `hpke:` (hexadecimal-encoded UTF-8 byte values: `68 70 6b 65 3a`).
+Let `enc` be the encapsulated key returned by `SetupBaseS` and `ct` the output of its single `Seal(aad, plaintext)`
+operation, including the AEAD tag. The wire string **MUST** be `hpke:` followed by unpadded base64url of `enc || ct`.
+The receiver splits off exactly `Nenc` bytes for `enc`, where `Nenc` is defined by the selected KEM, and passes the
+remainder to `Open` in a fresh `SetupBaseR` context. Inputs shorter than `Nenc` plus the AEAD tag length are rejected.
+No library-specific serialization, nonce prefix, or length prefix is added.
+
+The encrypted wrapper **MUST** also carry `hpke-key-id` and `hpke-ciphersuite`, copied from the server key response.
+`hpke-key-id` is unpadded base64url of the raw Server Encapsulation Key Identifier defined above. The PKD **MUST**
+select the matching retained key and suite, recompute the identifier, and use the raw identifier as AAD. Unknown key
+identifiers or mismatched suites are rejected. Servers **SHOULD** retain superseded decapsulation keys for at least
+24 hours after last advertising them, matching the permitted public-key cache lifetime. If a key must be retired
+immediately, queued messages encrypted to it will fail decryption.
 
 ### Protocol Message Processing
 
@@ -1714,16 +1784,20 @@ was valid (i.e., the request originated from the instance).
 
 #### Protocol Message Parsing
 
-The Public Key Directory expects a JSON blob in the HTTP request body. This should correspond to the structure of a
-[Protocol Message](#protocol-messages).
+Dispatch a direct `POST /api/revoke` using [its endpoint rules](#post-apirevoke) before outer-actor authentication.
+For ActivityPub delivery, extract the JSON string in the Note's `content` field; for dedicated HTTP APIs, parse the
+request body using that endpoint's wrapper format. Authenticate the HTTP request and bind its signing identity to
+the outer actor before dispatching the extracted [Protocol Message](#protocol-messages).
 
 The blob **MAY** be encrypted from the client software. See [Protocol Message Encryption](#protocol-message-encryption).
-If so, the JSON blob will be a top-level message containing only `!pkd-context` and `encrypted-message`.
+If so, the outer JSON object uses the [HPKE-encrypted wrapper](#hpke-encrypted-protocol-message-format), including
+its actor, key identifier, and cipher suite.
 
 Protocol Messages encrypted with HPKE in this way **MUST** always include an HTTP Signature header, and it **MUST** be 
 valid.
 
-Plaintext HTTP Requests containing these Protocol Messages **MAY** be signed with an HTTP Signature. If it is, first
+Plaintext HTTP requests carrying `RevokeKeyThirdParty` **MAY** be signed with an HTTP Signature; all other actions
+require one. When present, first
 [verify the HTTP Signature](https://swicg.github.io/activitypub-http-signature/#how-to-verify-a-signature) on the
 message, according to the ActivityPub specification.
 
@@ -1751,9 +1825,10 @@ Every Protocol Message received by a Public Key Directory **MUST** be unique. Ad
 message types (except `RevokeKeyThirdParty`) **MUST** be present and within a reasonable window. Public Key Directories
 **MAY** configure a preferred time window for timestamps, but it **MUST** be no greater than 30 days (2592000 seconds).
 
-After parsing the Protocol Message, verify that the `!pkd-context` matches the expected value for a Public Key Directory
-Protocol Message. If it is absent or mismatched, discard the message. Servers **MAY** count this as an invalid message 
-that incurs a rate limit penalty, but it is not required.
+For `RevokeKeyThirdParty`, dispatch the minimal record directly to [token validation](#revokekeythirdparty-validation-steps).
+For all other actions, verify that `!pkd-context` matches the expected value for a Public Key Directory Protocol 
+Message. If it is absent or mismatched, discard the message. Servers **MAY** count this as an invalid message that 
+incurs a rate limit penalty, but it is not required.
 
 Once we have established the `!pkd-context` matches, the `action` should be examined. If the action is one of the 
 following, a valid HTTP Signature **MUST** have been sent with the message: `AddKey`, `MoveIdentity`.
@@ -1764,10 +1839,18 @@ This may indicate a newer specification.
 Next, pass the deserialized JSON to a handler (function, class, etc.) for that specific action type. This behavior
 **MUST** implement the validation steps relevant to the appropriate Protocol Message.
 
-After the message validation is complete, [commit the Protocol Message to the Transparency Log](#tlog-integration).
-If the Transparency Log integration fails, return an HTTP 500 response to the client and abort.
+Whenever a handler selects a signing key by `key-id`, it **MUST** verify that the key is active and belongs to the Actor
+whose signature is required (`old-actor` for migration and `operator` for BurnDown). An unsigned key hint **MUST NOT**
+permit the use of a revoked key or a key belonging to another Actor.
 
-Finally, make the appropriate changes to the local database (based on what action is to be performed).
+Validation, replay detection, log ordering, and the corresponding state transition **MUST** be serialized so each
+accepted message is validated against the state immediately preceding its log entry. For `MoveIdentity`, validate both
+Actor IDs in that transaction.
+
+After validation, durably record the accepted Protocol Message and its state transition before acknowledging success.
+The log and database **MUST** recover to the same accepted prefix after a crash. Implementations **MAY** use a 
+transactional journal followed by recoverable log publication; no root may be served as current until its state is
+available. If insertion fails, return an HTTP 500 response and do not expose a partially applied transition.
 
 ### TOTP
 
@@ -1775,7 +1858,8 @@ Every Fediverse instance may enroll a secret key for use with [TOTP (RFC 6238)](
 If one is enrolled for a given instance, an TOTP challenge will be required in order to successfully issue a 
 [BurnDown](#burndown) protocol message, or to rotate or disenroll the TOTP secret.
 
-Every Fediverse instance will have one TOTP secret that may be shared across administrators, for the following reasons:
+Every enrolled Fediverse instance will have one TOTP secret that may be shared across administrators, for the following
+reasons:
 
 1. The Public Key Directory doesn't know which Actor on a given instance is an administrator, and which isn't.
 2. If an attacker gets root access to your instance, if TOTPs were per-Actor, they could just issue protocol messages
@@ -1831,16 +1915,18 @@ See the [corresponding JSON REST API endpoint](#post-apitotprotate) for details.
 HTTP requests to enroll, disenroll, or rotate the TOTP secret will include a [construction congruent to protocol signatures](#protocol-signatures),
 with the following tweaks:
 
-* The `action` will simply be `totp-enroll`, `totp-disenroll`, or `totp-rotate`.
-* The `message` key will be replaced with `enrollment`, `disenrollment`, or `rotation`.
-    * Its contents will be serialized exactly the same as Protocol Messages, to facilitate code reuse.
+* The signed `action` is the literal, case-sensitive value on the wire: `TOTP-Enroll`, `TOTP-Disenroll`, or `TOTP-Rotate`.
+* The HTTP body carries its object under `enrollment`, `disenrollment`, or `rotation`, respectively.
+  In PAE, that operation-specific field name replaces `message`. Its value piece is `canonical_json` of the
+  corresponding object. For example, disenrollment uses the six pieces `!pkd-context`, its value, `action`,
+  `TOTP-Disenroll`, `disenrollment`, and the canonical object bytes.
 * The `recent-merkle-root` will be omitted.
 
-Each message-equivalent object **MUST** have an `actor-id` field, which allows the Public Key Directory software know
-which public key to use when verifying the message.
+Each message-equivalent object **MUST** have an `actor-id` field, which identifies the Actor whose
+key is used when verifying the message.
 
 The Public Key Directory software **MUST** verify that the Actor ID belongs to the instance in scope for the TOTP.
-Additionally, the HTTP Signature on the HTTP request body **MUST** also match the public key for the same actor.
+Additionally, the HTTP Signature on the HTTP request body **MUST** also verify with a public key for the same Actor.
 
 #### TOTP Verification
 
@@ -1865,6 +1951,9 @@ During validation, only one valid window is accepted.
 
 This section documents the JSON REST API available over HTTPS. Response bodies will be JSON (if the status code is 200).
 If applicable, HTTP request bodies are also expected to be JSON.
+
+All responses containing inclusion proofs additionally require the common proof metadata defined in
+[Tlog Integration](#tlog-integration). That requirement applies to each proof-bearing object in list responses.
 
 Every HTTP response will include a signature over the HTTP response body, which will be sent as an additional HTTP
 header, adhering to [RFC 9421](https://www.rfc-editor.org/rfc/rfc9421.html).
@@ -1969,6 +2058,8 @@ An HTTP 200 OK response will contain the following response fields:
 | `!pkd-context`  | string   | Domain separation                        |
 | `actor-id`      | string   | Matches the request parameter, sanitized |
 | `public-keys`   | object[] | Array of objects (see next table)        |
+| `merkle-root`   | string   | Root of the snapshot used for this list  |
+| `tree-size`     | string   | Number of entries in that snapshot       |
 
 The `!pkd-context` field will be set to the ASCII string `fedi-e2ee:v1/api/actor/get-keys`.
 
@@ -1979,7 +2070,7 @@ Each entry in the `public-keys` array will contain the following fields:
 | `created`         | string   | [Timestamp](#timestamps)                                                                   |
 | `key-id`          | string   | See [Key IDs](#key-identifiers)                                                            |
 | `inclusion-proof` | string[] | The intermediate nodes on the path needed to validate this Protocol Message's Merkle root. |
-| `merkle-root`     | string   | Merkle tree root hash for AddKey                                                           |
+| `merkle-root`     | string   | Tree root against which this inclusion proof is generated                                                           |
 | `public-key`      | string   | Public key                                                                                 |
 
 Only non-revoked public keys will be included in this list.
@@ -1990,29 +2081,19 @@ Only non-revoked public keys will be included in this list.
 {
   "!pkd-context": "fedi-e2ee:v1/api/actor/get-keys",
   "actor-id": "https://example.com/alice",
-  "public-keys": [
-    {
-      "created": "1722176511",
-      "key-id": "foo",
-      "inclusion-proof": ["yWF2i5NqdyB9s0nEGnNQpoxSOcIwySMCch5xTOJurwE", "b67xzsl8mtyMGphDa-DNJEyrM0lWIgp94W36svRxjW4", "omGuBQqThwTt-hAFM7Pk_4Yx_21YNe8f8zX_Lxo9dpc"],
-      "merkle-root": "pkd-mr-v1:rZgQvJn16wkOuNq3ejHqC0zDkuQ-3GBpCR0YP6Xy5yQ",
-      "public-key": "mldsa44:W1PmQysRS473F_c2PSTaLE1_zADh4Z3i_XclrZAfSLPXcZrXHjGSQ-81Y2smOqG19YkRquBLByhSp0IgD5yJ-VdMSAurEY_cqGSFemBogTkQTL73kSOipVI45bareFTnOYHxKhWYVCyr8c1Ba8Fp-vhhXaOD5eqvJhxjjzfZuvYbJTtvK6mj8J--PxVIBLcVPrkpcgJdUqNHOkLOj3mSm6ZaQtPtkTgXuUtknM7fN6NmcE-Va3Q4mIrfTA7WM6mNFR9PEwkcwSzkzXsP2M1S02C1TGYsXGd0KCc8Ci2bWwCF7LwWE0MLHTecrvJzDHvVrDcVXWDCxMHRtKC6IDx-BAjxq1LDOApvu04IU8kpRnGxEg7-DFQ-KW6pxNVF3fAIj8IaROfRVAlYpRAhym8vQpqlhp4T7MD8TKojbu_NwvOwBKTpoe1WfmPjayfV98F7E4aE7V6asqyh_UuPBEaCTrIrIwRuN7elVfp07Oz1fR6NFMkRfw7VChReP0bP9L60pdX4SEXkN4kDSuebh9Dyg18Cl2EkS8gC781w7C7l_ByFscKwKcbFo5Lp7uiuT1cW1g6n26rvtc41uaxC6DfNctWJlWXhLj22X9qTmYmCjHMjywk0AUV6kJAyPBBwvFV8XcHHY6bu4vAyPNriz07uzEbfn3Uxc8Mjg5jlwJZ63PQ22OIwvJtHM8koenbb-6kW9hUA1MMa5AQycJm9M3-9O5K5ub0gGPWeK8rS24Vir9oW7X_X_ZZSbi53dZUpygvHwbrWQClJrXJTBfteB6w5ySXnoL1fw8wWJZr0ecNI4a8xyR1YdtGB4O1k0flVv3-3qrxe2nLVpYqP-cJ40wBBIaVwK-roShRvQlSnaeWhO2gf-tJfEu8EJDDLLjHTgosEMIEER3yFSfSbqb1uovWKLjZLQBDyZHpyeBbF7if3DUWGbdH7Z2e636aVFNFzLbBwIkVp0KKZWRfJI8gdtEcrPToh4AKEcqayQAvrd_D8JtxJCu7iVlXRjWK72TrYL1DN931KbtIx0nFjs5WFFS3gb51-wyw_qLKjCqGbIA17xoizR2L6BwFBZDawQQPQnytFoApMXKomQgcJOdhA1WlCLn5vQvT1RZMnRo1K_ZsLYw4rGdL9vZrjQP26K2_3aKuAwSIz-arg208mkIDf52LjZX1RmZXPv-fMPnPzvoGdjBoGte303kniqFCUXQ2A-tFr_YwaRi57Cn8VkVA5anOFRLHPGqpWXu3h3lStvUiZ9yEAXfZ1xWEJjYxTNlkRq7RUkVcxOygQV_GTKedh3lb3rXaI0CpyAzZZy2K-XVUr3vKNWyCkKFlZTSC62HxKSfyvL6COqvZ4UEWVt59emnTFjPIHv3J26EfBG08ePqeSwyotQzJPgOT92el98oiqvE6wnTLgCukhy_DlHhLybVmB2Lj1JWm9qhEfQdzfiiv66OVzp08jr4XlFgA1od8a85UgR12xKgzzKwb5iENZmURJKjpiJ_ujJYkmgYF00yJCTmQqlblVAxYvb760cDHFgtdhVLporThy7yS2iUzTTae0ADW6XXJbP7KRU_G-OQ6WHUAE4roCbFk7Rdv0Cg5gAtZlwjg0cCIiZxjUq1qYvIuLGZiQY1N-2lXv6A5d01RN4J9OGedLZfdrGHWiG-JbaucZOTAwDAxspzHpe_JiAhwbqxQ5MFrXXtZX5g6_N2KujU_XsqOYCOT2hSGr-z5Jvr4_8LjkqPQy3b0M1bYJ-QLzDw"
-    },
-    {
-      "created": "1722603182",
-      "key-id": "bar",
-      "inclusion-proof": ["-h8Ld1pCvMEopujWQ3dcAW3D6_dgdnwfazlRfSSRXUM", "b67xzsl8mtyMGphDa-DNJEyrM0lWIgp94W36svRxjW4", "omGuBQqThwTt-hAFM7Pk_4Yx_21YNe8f8zX_Lxo9dpc"],
-      "merkle-root": "pkd-mr-v1:p0n-vBu3mEx6BxnFKe6DDknwKUR8U42i8y_0VmEReg4",
-      "public-key": "mldsa44:Ei--AxSI5R0HLBvSs2JV2B_zv7BICF5ZBj1hFVyunWM8FQgy150jC-29uAyVL8rzThg_XVGntqaIMllpoPaEYhTlwFaPsoP9Pgek2EoTm2PM1JwXyLrMNlaNvoyg34jfhKhkHCBJ1kLiGGBIVteSUyRTtWhdkUe97u4C2sxptadntt_m3Tn0Y0GcsKorMwQ84xz9TdmerYG_YalXdOKWF01WbmjyNKM1pdbfg05ah5zLKVY5w0a6wYyYUkIgFL6UUunZ6RlnbGv_YMeKosppX_yToR-oWXl_v0PRmfLRbpcb7Nh47cdhbmpjR2rBhOqigT-oHkESiigPtS7PUGJ-DZS0Uwk3E_juSZYl2IKJunqDyLPP-VKZ0F60pElg5AF4kgwL8EfeEe0fcVRUPIjcQ5nX2eOny7Akeb_bpIvJj_t7qv0otiEBmMKhAkkk6tUStWPiVRQfRSrnThIbVNua5GGHA95_L3rNhk6GwxQNEjVYr2vr94oY4rhl3YVBWunR5b4DBCu_sPWB2d95H-t8V_8CVIPSF_d7mbPe3EMJzfB0HfTwOlpiybrlk2eVUXu54UdNvYNXLsTB6LPWhQU1MEcGRSGWEKrBAkPjq30csiQJYZ5PXCEdYdnXsrk0Th9nJlDkMQ9Joxq5Y1eDP59tBK77qPwXPWjeySzEapJmZTR4KZ1jn35gghROeb5ItcObbRhs-oYBoTfiPgvaxFn27pEgNG275f2xvJHRTywqjKpEgrXXrL24udySWyAYI0hlxfSkrvP52_t4BmzH0NISF3GvO1ymKERoL__AEkM-Hil353w1aHepwweN3cpSRjr7FUFQAyIeOo4c37ZlupUDvyY2xVE8EBoH3CRJuHQ1WdgYy8NeqW0Lb2MR6om6sH0eNkllxmCilSG_gq-WuQn-pNczvf413cetP3LV6t6DY4QXqFTVNb8nG-IMWwbTs2AJRKHEjvG3XN1onH4jEmy9b6om7UkpvTOA2kIQrtDHgkSMHDRkJwGpZ1WtyMNTQ0qnK1q9JHB0KJnOccDlOAqa1R4gRR3ekBYSTRzS0mvzoX6bQfHBTXv6u8JekShBJeRJ2PiBxOw3BpLJcYJvWljHAaDJPiSLLCjrReSbSC8fcunkhjUzVHdFlrlLpNPecll5HvECffb5FVOIBbSTlDNHHE3L8RLNouScI5PJpLr9f9UBtHiTTPC0cGwZWsgSC3hx_u_95Ecm57I9P4jv__Eje7RPak8Gzap2EWWiwQoXfnE40E7gVojz2fOz8I7N7lC6r0ZKQvoPg2jiPID5FTxKi_RMu6JzFPS7EMCWLblheTjXZO_9oQbkPXv2-xaiA6CDfIpde-L7XZQJHZ1C4ubopJzY9vSrw-yE7EeBtjSlenxmjumLI7Vl-oqmB7eupuWMof48mbOqcU8hluOFqADTbz3uog-tq3XDiI3tjsE-IBxvgASOv2kR9UeIB4NrtHrQMLMiWo0rnfMIWfSY0LEt8p00wrlaxz0cB5IVRDmaCd2wt0rwSWflQCGYR5MTNZ-sQWIOa96UKDd6ikd91suY3iA2De_yS_vi7VFpraMBQj_Z09ttwolZ7Nl4CeIaNnJZt0C7gXpwhLawd536B1BLDtMqChl3fIPI4-yfRMDsdd5wOb85amep81u4CORPdrNIWRpXh60mFIbRFRL3XfHVpVL37RfWdP8YGPmhpVXdEYej987yrNPP3PlG9oSt-q864Wex3OE5P3_zljz3clOE5g"
-    },
-    {
-      "created": "1730902833",
-      "key-id": "baz",
-      "inclusion-proof": ["bqtD85NcSflBq0XGVuTwtvnoZ7AZcZYdUm7V8ScF1LI", "1ftW_n_zhfgCwenBdTaRJDEETmluqD3OPRN7hK8Jnvo", "omGuBQqThwTt-hAFM7Pk_4Yx_21YNe8f8zX_Lxo9dpc"],
-      "merkle-root": "pkd-mr-v1:HlRR_f1fFrRGu7Mczkdi41po07iP9JYjCp1GBb2y_nk",
-      "public-key": "mldsa44:1cLJJUlghEcfEr_vii6CzsC27LExgh8jJUTRXVL9MdrS7ifvBvYOIuKUD3_OOpx-S0PprEtcX-K1FwCQwL7wQHX3hQvZO60w7NzyE-o6Oz3tlndq4G0QchpxwS9gEH1xWtd5sg4LSQ9OaBv2JRwEHgnP1oQe96PxwNmRD_PiYOchoa_-AHtUn0KlTAV9zwzn1mpMS5WGUobPd0Bg0ZWs3KIMgmePkMcklajYGtOY4Not2ZQFxDMbfnLUx-KflZP3fZmyBgbm5mEaET6C3Dh5yVk-UgnwV6DPsUTS6eh3tMp5x4Ii5OOldmTrf3nyIzfMCm40yGonEIBQDmT6IPQTmg0Ma1hr1KwxZxoRqdhJP1WJXeQi9K4VqgRb9Bvu1WReyILbrvtRFqgU0KLwJyIxWy1e6D-mo79gFNilugPUNcQMLOXY4GYk3xaoxGfs7esd3NS4jpCAMVIHLQHZbve7YunCOuEDqkv0G0f_hsCD7YI2-ejMgdek-C9HoOpkf8rPpkNma5XK-rc4PVmF5HfcwPSSG0O3VKM4_2G0rep4tf85JljdMrCJcbLi03SlrcJTcaM1T4wdhP4-p1jAQElFKDsWC5GHem9ovnPPFx6FDOtPkAMDK7N9f2slZNIXNGUF8w92i-7V7TBN-mhyrnSqjSPXVeU4TmGlaYwHQ9mGDJk-ZG9ujjDwl7_g2011SaK_IFFHh8z9OleJQhy80bN7lxOgzttasPS0YLQsFL9G2LVfgwwhukXWz0-zSwfByO1e7X_Hq01fwtIZ5Zmwbl2GUSwRIgsbGne0wGsfXS5n7YrqdVtwt6BPpEioMqpHajCZ3wCZ_XRlQj2IbJZ2Y6Ibn7krK_ZeYBZdh_f7cJJlzh8M0KfY2DbIFmA_qMHquwP6amfmJD0-Lji-ShCk--TIBZTIbdNd7Dy3IxjpQTD94yQB_QxYpJgMoMxUjQu6cB4A1JAE9gOghZrPpW_Qv6M0Rppp3F3eXZdOvqUjiN-uIrWsuGwIVkB5h1-j1N4qVt2l7QV6AHId1-TZWYL1bMiFXIZPvvpk6xUr-zDjn_P0RyRK3zkfPgggr9ueT7c-73mxMW_0iKQb9ihnvUKVZsg6X9ea-WttGJ9AiemFCqbWvQdnVoJDxParc-LYunta3YixfGTqDejieILVLhZo-Bh5WQkLrvbufDeQeclMggnDvi8TMYpdZTHO8VWSoLF38Y80W-MwD8S9apBT8xDPWFf9eDn4Gpd--vXbjfMx6ZqpZFrXJo6-jVrdZ3LKkoRV_bdIq2uPRmm5xHLZ_SMrTUaE8W2heJbsqyX_xPCq3GTH5otSCnLLjBlsuJakMRnTTtftprxhcCYzvGGB3ZGEtl5NvKQ6ozSXCjXOgHktGX0IyMGsgZvJR9WkW7ZNFRtD0A_mhjyyc_TqfC68SJbTQRtbU3YOYO5-R-_5i0cEtqMrsBvUgIGQF0tdN-sduX4F4QX-V-Fd6V9JP0og54NRb1FITa-B9diueVgPvYHCo8QA2kuD5g_98IWj5Oy8cA0E6Mga9SEOchH-Hvc5cosVs4DD7nIksCrkSYCNuarh85UkHZTrR-_jxWQNUAWagNssMYQ5yWso-nVNjlN70TSW08qBBpnQ_7n8ki54_8KCPBC2Zv0dl5SmQyt1EpNKVXOmyJN4tTjhXHWv3HZ913zwy4Id-RBzWeiiIS2Z6cLHwc1KD6otvurWKcqTAqZicNYrmFgMYPR_9a76WPDvbVfLook3gA"
-    }
-  ]
+  "merkle-root": "pkd-mr-v1:<snapshot-root>",
+  "tree-size": "9",
+  "public-keys": [{
+    "created": "1722176511",
+    "key-id": "<base64url-key-id>",
+    "public-key": "mldsa44:<encoded-key>",
+    "leaf-index": "0",
+    "tree-size": "9",
+    "merkle-root": "pkd-mr-v1:<snapshot-root>",
+    "record-root": "pkd-mr-v1:<root-after-first-entry>",
+    "entry": "<base64url-entry>",
+    "inclusion-proof": ["<node-1>", "<node-2>", "<node-3>", "<node-4>"]
+  }]
 }
 ```
 
@@ -2032,7 +2113,7 @@ An HTTP 200 OK response will contain the following response fields:
 | `created`          | string         | [Timestamp](#timestamps)                                                                   |
 | `inclusion-proof`  | string[]       | The intermediate nodes on the path needed to validate this Protocol Message's Merkle root. |
 | `key-id`           | string         | See [Key IDs](#key-identifiers)                                                            |
-| `merkle-root`      | string         | Merkle tree root hash for AddKey                                                           |
+| `merkle-root`      | string         | Tree root against which this inclusion proof is generated                                                           |
 | `public-key`       | string         | Public key                                                                                 |
 | `revoked`          | string \| null | [Timestamp](#timestamps) (or null)                                                         |
 | `revoke-root`      | string \| null | Merkle tree root hash for RevokeKey (or null)                                              |
@@ -2069,10 +2150,13 @@ An HTTP 200 OK response will contain the following response fields:
 | `!pkd-context` | string   | Domain separation                        |
 | `actor-id`     | string   | Matches the request parameter, sanitized |
 | `auxiliary`    | object[] | Array of objects (see next table)        |
+| `merkle-root`  | string   | Root of the snapshot used for this list  |
+| `tree-size`    | string   | Number of entries in that snapshot       |
 
 The `!pkd-context` field will be set to the ASCII string `fedi-e2ee:v1/api/actor/aux-info`.
 
-Each entry in the `auxiliary` array will contain the following fields:
+Each entry in the `auxiliary` array includes `inclusion-proof`, `merkle-root` and the common proof metadata
+(`tree-size`, `leaf-index`, `entry`, `record-root`), in addition to the following fields:
 
 | Response Field | Type   | Remarks                                          |
 |----------------|--------|--------------------------------------------------|
@@ -2086,33 +2170,19 @@ Each entry in the `auxiliary` array will contain the following fields:
 {
   "!pkd-context": "fedi-e2ee:v1/api/actor/aux-info",
   "actor-id": "https://example.com/alice",
-  "auxiliary": [
-    {
-      "aux-id": "XUUDSZSwIWsanCX9Dr4WH5g9p1_pTaK6hZymeISJI0A",
-      "aux-type": "age-v1",
-      "created": "1730902834"
-    },
-    {
-      "aux-id": "qVca3ELZdRW2yGZj8kfbynFKPDrOCoKzFJlqwquzfDw",
-      "aux-type": "openssh",
-      "created": "1730902835"
-    },
-    {
-      "aux-id": "qKqisbMDuIUu3BARNxZC3eTlmkVdCCOhW96fwX66-tg",
-      "aux-type": "minisign",
-      "created": "1730902836"
-    },
-    {
-      "aux-id": "nSQbDDlBUmyGnY0TWoNT00vlxzNerRJP9vSwjqKDPU8",
-      "aux-type": "matrix-v3",
-      "created": "1730902837"
-    },
-    {
-      "aux-id": "wb9dIfesihn9g0gpyL_sMVdFuUYY3ZfQXnGCFy-F53Y",
-      "aux-type": "openpgp",
-      "created": "1730902838"
-    }
-  ]
+  "merkle-root": "pkd-mr-v1:<snapshot-root>",
+  "tree-size": "3",
+  "auxiliary": [{
+    "aux-id": "<base64url-auxiliary-id>",
+    "aux-type": "openssh",
+    "created": "1730902835",
+    "leaf-index": "2",
+    "tree-size": "3",
+    "merkle-root": "pkd-mr-v1:<snapshot-root>",
+    "record-root": "pkd-mr-v1:<snapshot-root>",
+    "entry": "<base64url-entry>",
+    "inclusion-proof": ["<root-of-first-two-entries>"]
+  }]
 }
 ```
 
@@ -2134,7 +2204,7 @@ An HTTP 200 OK response will contain the following response fields:
 | `aux-type`        | string         | [Auxiliary Data Type](#auxiliary-data)                                                     |
 | `created`         | string         | [Timestamp](#timestamps)                                                                   |
 | `inclusion-proof` | string[]       | The intermediate nodes on the path needed to validate this Protocol Message's Merkle root. |
-| `merkle-root`     | string         | Merkle tree root hash for AddAuxData                                                       |
+| `merkle-root`     | string         | Tree root against which the inclusion proof was generated                                                       |
 | `revoked`         | string \| null | [Timestamp](#timestamps) (or null)                                                         |
 | `revoke-root`     | string \| null | Merkle tree root hash for RevokeAuxData (or null)                                          |
 
@@ -2169,6 +2239,7 @@ An HTTP 200 OK response will contain the following response fields:
 | `current-time` | string | [Timestamp](#timestamps)                    |
 | `created`      | string | [Timestamp](#timestamps)                    |
 | `merkle-root`  | string | Merkle tree root hash for the latest record |
+| `tree-size`    | string | Number of entries at the advertised root    |
 
 The `!pkd-context` field will be set to the ASCII string `fedi-e2ee:v1/api/history`.
 
@@ -2179,6 +2250,7 @@ The `!pkd-context` field will be set to the ASCII string `fedi-e2ee:v1/api/histo
   "!pkd-context": "fedi-e2ee:v1/api/history",
   "current-time": "1730905988",
   "created": "1601016659",
+  "tree-size": "9",
   "merkle-root": "pkd-mr-v1:XINzPw6Z8ygzDQSZVpGtUmjVIqGVkkzWat_tkuWit3M"
 }
 ```
@@ -2239,7 +2311,7 @@ An HTTP 200 OK response will contain the following response fields:
 | `!pkd-context`      | string                      | Domain separation                                                                                                                  |
 | `created`           | string                      | [Timestamp](#timestamps)                                                                                                           |
 | `dir-publickeyhash` | string                      | Base64url-encoded hash of the public key used to sign this entry in the Merkle Tree                                                |
-| `dir-signature`     | string                      | Base64url-encoded signature of the encrypted-message by the Public Key Directory                                                   |
+| `dir-signature`     | string                      | Base64url-encoded PKD signature over the raw 32-byte canonical record hash                                                   |
 | `encrypted-message` | string                      | Protocol message [with encrypted attributes](#encrypting-message-attributes-to-enable-crypto-shredding) (committed to Merkle tree) |
 | `inclusion-proof`   | string[]                    | The intermediate nodes on the path needed to validate this Protocol Message's Merkle root.                                         |
 | `message`           | map \| null                 | Decrypted protocol message (or null)                                                                                               |
@@ -2423,6 +2495,7 @@ An HTTP 200 OK response will contain the following response fields:
 | `current-time`     | string | [Timestamp](#timestamps)          |
 | `hpke-ciphersuite` | string | See below                         |
 | `hpke-public-key`  | string | Base64url-encoded HPKE public key |
+| `hpke-key-id`      | string | Unpadded base64url of the raw Server Encapsulation Key Identifier |
 
 The `!pkd-context` field will be set to the ASCII string `fedi-e2ee:v1/api/server-public-key`.
 
@@ -2435,7 +2508,8 @@ The `hpke-ciphersuite` string will refer to an [HPKE cipher suite](#hpke-cipher-
   "!pkd-context": "fedi-e2ee:v1/api/server-public-key",
   "current-time": "1730909831",
   "hpke-ciphersuite": "X-Wing, HKDF-SHA256, ChaCha20Poly1305",
-  "hpke-public-key": "base64url-encoded-1216-byte-X-Wing-encapsulation-key"
+  "hpke-public-key": "base64url-encoded-1216-byte-X-Wing-encapsulation-key",
+  "hpke-key-id": "base64url-encoded-server-encapsulation-key-identifier"
 }
 ```
 
@@ -2477,12 +2551,15 @@ The following HTTP request parameters **MUST** be included:
 | `current-time`     | string | [Timestamp](#timestamps) |
 | `revocation-token` | string | Revocation token         |
 
-If the revocation token is valid, it will be processed and an HTTP 200 OK response will be returned.
+The request context **MUST** equal `fedi-e2ee:v1/api/revoke`. An HTTP signature is optional and, when present, must 
+verify. This endpoint has no outer actor. Validate the timestamp syntax, then construct the Protocol Message `{"action":"RevokeKeyThirdParty","revocation-token":TOKEN}` using the submitted token string. Only this two-field
+object is committed. The request timestamp has no effect on token validity or replay identity.
 
-If the revocation token is invalid, an HTTP 204 No Content response will be returned.
+If the revocation token is valid, an HTTP 200 OK response will be returned, including for a previously accepted token.
 
-Either way, the response body will only contain a `!pkd-context` header and a timestamp.
-The `!pkd-context` field will be set to the ASCII string `fedi-e2ee:v1/api/revoke`.
+If the revocation token is invalid, an HTTP 204 No Content response will be returned with an empty body.
+
+In the HTTP 200 response, the `!pkd-context` field will be set to the ASCII string `fedi-e2ee:v1/api/revoke`.
 
 **Example Response**:
 
@@ -2529,8 +2606,7 @@ The disenrollment object will consist of the following fields:
 }
 ```
 
-If there is no TOTP secret key enrolled for a specific instance, the OTP is ignored and a "success" response is 
-returned.
+If there is no TOTP secret enrolled for the instance, disenrollment fails.
 
 If the TOTP secret is enrolled, but the OTP is incorrect, return an HTTP 403 error. This should count as a penalty for
 rate-limiting.
@@ -2596,7 +2672,7 @@ The `!pkd-context` field will be set to the ASCII string `fedi-e2ee:v1/api/totp/
 
 The `action` field will be set to `TOTP-Rotate`.
 
-The enrollment object will consist of the following fields:
+The `rotation` object will consist of the following fields:
 
 | Request Parameter  | Type   | Remarks                                                      |
 |--------------------|--------|--------------------------------------------------------------|
@@ -2639,23 +2715,9 @@ The following HTTP request parameters **MUST** be included:
 The `witness` field will be used by the PKD server software to lookup the public key to use to validate the
 signature attached to `cosigned`.
 
-Example request body:
-
-```json5
-{
-  "witness": "https://example.com",
-  "cosigned": "{\"!pkd-context\":\"fedi-e2ee-v1:cosignature\",\"current-time\":\"1765655318\",\"hostname\":\"http://pkd.example.com\",\"merkle-root\":\"pkd-mr-v1:Hy3Qtg_8f0iccceOFaO9qlT8sY5cH0OociI3ZUtXgjg\",\"signature\":\"EnYOLIf1jCJRuoEyzMJfufRVBuZUGMDiqwLK3rMJCaGCOXJaWwsQgRFAJgx8jXl3NmTy29bOYi8J5Nxn0EDnMTgemZ8VrVM2RtqS0IfG-5o3_UBf9ObpI5Y3fG98M4sSPPWQf8FkwelGy8ZXa3CxpSuzsin0fYUnJox5eA0kbMScO2cvSc5oIBvwKtep4nxzI3haM6ESMIcR5KaScD6PITAsepMGZawcm7lwu03rqDhleItWaMIUUpEnvbWBIPsVme0QU5Kz-Tz0kfYv04TB7iZiNJ164m5txK90Fh9d_DEPYQZoUnv4OTrHsd-7h2wl4y__AQrnG6UhvFpmwukHvJcq3u7TmWXpXp2YnXX3sgqUdSkmmvCeYis2qJG0axo1ihuM6FmGTwJIenzLMCWKSzX011-g3m_BtP4CWLezcicENB0XEUtHugIYYtCESPm0HTvl_DYTpWkIgBkQzlVg3pFZTCqbYh7rb-DWFTBxKT6FV5hVkeN5uTHk62zQAgWKqrM8nxuVVUrR5E03YDI-DcQDauyBBsGhwb4b9Zvc4Ptm3Bimwr_hkYFkkrkKl0lvoB1-WT7yOJbZZ4Ck_Au-mP7znHoFCSUi564CLSPblDjPznm_G3I7YZF4nrOX6wo9A2P6Yw26qLc2jxactYnHmoVgG_0IjHaE2uGOqe4yiuQ9_rC3Ln758xRXMGw9YMyFysjW2orHCbtd8_OEX829NjJl3Oza6b17XpOf5XMZ4JzuIWoa_0kTHd6SDdLaB8K_ApQeCDsb6ivghPhjYWsCZr6TMPDWTnrMxfnMTx9hZBoLgiY1ZIeZYLn7tryqQOipNJh_BEzIXL-EDxqLKs_kHz6MD3C2mZPPp1-w5OIQnEMMpVSJ5PSoabHjUuAnl1CiyRDFOrL5dQUEpzWJ38FBHG9wTuFL_cjYhKP-p0LGkWUrEVdZknXHpUHeZW4uSgoMeUELXcZyxGI5kAAPbVtiU-f_oqrZksd7THiFveBdwu-dtBFyU1NBwZzc8Mne4VAnDfEyG4vgJ7aTAh-2AWJvML-Pk0tM6L_j8ch0iyHQ8MphSTrzXuOYh1YslK6FycjZbKHba5Rhn5fKesB9dcLmKufnAjHNyq9fEzSZABVyH8-UQunm0BNXrhieVKlxt4LCka-Z2Lcz4q9aNjS0D2Sv8alCdatis7up0GVrnk9qvQe64bGsgQb2iEqEIMh34dS-PRXvP4UeAbIgAQODsU_IovPoM7RFx7eBdaR_aQUF8zZRxFbjfUvTQTWQG7wJQQ9bSESpa2_rLYTUYl3NGRvD348jpJcfZ-WzPIkpPBjvYpihF9GgHzUwA5lLIcwcXv1AjdNnL-Q_mqdYEi4covdNDVHKqZjgc0-CxZs0SUQW9ed9w3WvSOOzNuONznExT1NRf6kUwZqBDO-JRyl0dCNt9WhCyleC7ogq-3tN9wboMGwsJlS1SyZ36zQFNIdhq8TKM6ZiKvqfOGO8v5-V6BEZLCcuwS3z7Cy1ZsVCmqBve6a46Ul-vrK6IAWW4x80gh4IA369FIw_H3QZHyejLombkIs7fJ_gSSvxB0TNjZXVghythUiEv7o0lqJIDYrHs0E9eW_Q1IP1HcKIjCxw3VBRATM-iQhmGqGR14FMlzBxEp2D1tJgUfNk03p8YdW0uBZ5otGLhIMNRjBQhIB4KrjI9mMuBAAf9Oxm0dkHAPepDQwU2lNS1qsta9oRrBLxDrF0-Z6uncKx0Bo76aEQJjikblwksgsE3HQuzCeRgKw5DHJ-IKqBfRgpaiFlVv3f4iAzJV_m8ttPPZMsxc0Gsi_rcs2Eb-kz9Om-0dAABK6QexUSmsp-21Ze2Mq2-1OKZXynqviqEHlULscJetok_nj5n-ZpEMcdoTYtgU3RUyIWtRV_06jf5SedI5AQAVa3eEV6N0tZUBxNvBi1dhvraztsPr-1WAWxs6uYLO1Xp24MeGr3mPB8nyItW1fV3MPRvasZbMM8fiIVNfdLgC1jams0S_zMxcg5EVxsFEyxbsyWkvSBxUNE5UDQSKi2nTAWZy66Pey1DUTJxIKAtsaIO_7hXTJzapx5IVEII8tFzfYAkvk0HkDoYhpaXACVnDx_caLSlYVhd6esyPip39lEvRy14Dezq7mkcn5vyHA8yPouDU-6QhPJrzFcLcZ-m2nKHltW6MNCh5xWRLQPmqiODi267m37ScJB2gfwJT8MAbW6vOKVkTty4_xXu34MKUhUE3u9ahuZbb-eVFHgIbS6coc1othb7jLSr-2FAgvhC_CQxvUfG55bE-wZI37_AMAN33vWbkjJAp-r9Ybi1EYitv5WPfN-KfGjPJoOUmPpRWklKTg1WHKMKaxsDOLxYqaVhtpeRBxbJfPW4qIZ-aAYYGLfmV4xWspJDxFigj3kX9i4cAK6v8oPyBUUKQ1fVf21SFhyizhTeCR_Ciah5q5-IwY8NDA6UVOY0iHOsUGxB3xsM_bZoc5Oa4MM-U7DgqhqO0eiDE7IX_HRBFuDxB9fDZxUmfREHd1Nf098sWrIqgvwzsIhF7kQep2fFjt9wuZfFPwEYShzl0sf2AkPU_ytstPiwaDgns2AO4OFtf83-7ZrLmO_k-_-_wFqvEsNwB0X31syV9_NgHXsyqkHMTkzUvNoIrc9jOl6rVLhSP1fGGdZYKWBvjmCT0BA5VH3g8xnxSqsIO9vOKDGUwSfAwiiOYeO07gkDAhDgtW58bxsZK3fZ7okMRLPQ9Ls04lIow6KnewVK6tzkxLglqbnsh4_gUruqzJYTd3_Ehf2lfdcSgB4R09mefk8X_20Mg2dzdI-oasONYoAocBS0gyEl1m4sEE6Wtw4-uoedn-CDCnmjrrUWGN--9mbZdPjhCG2ninVbEppNhGv-3F1kQg1qlAmRkjqWP2Pl7nIUA8tyeEZHt4eBe1uN9Hgo1cYehRPTJtKAY18Xcek7OS3rMM7hExmaxY_h0Xcdf6ON_qFYzJ2IyZtFeMENQNG_6smMCL1ogRmnPIe50_Dkg4VZwF10gT6lsdn_PzqOWoT5NlAbCJ3p7VvQOdpGJgRTGJoXv5PUeC30IWmW37sLn4pqYWuVAhRKNvb6ZfsRqiWnSjr7C3-dLTxP7oUFhgfIiYyZGZ7fJaeoKXM2N3n8fT-BREfLThAUV9nam6AhY-wucrN0eHk6_H4BRYgOXSDh8UYPVl2epeYo6isrbq7x8jg-AAAAAAAAAAAABYuNkc\"}"
-}
-```
-
-The public key used in this example: 
-
-```
-mldsa44:DI6Kmmwhsfp_xoLQYNFUhwsCkO-ms6FBUn5brFRbQPkE0cckbDoxsCRHJ3D294dZ7LKU8pV-VI9oVXSZ78koXz-FSDHURe8ZHbbZUttPezRcK8qcfwf58uONqLj7b78X5H-0p-2fKxtY07SLHp81p9TcXAdvXc2vmRM3hz_lxVAcFy4NFBFPiFTH5oqymzCGI8Un6Vh5SmDGX4nWqj6hW5Oox8zMAQ4K7iIIOdXCqVqgGQwaQ3lhNwuoHoCs8LLimmfiVlY_h2iNtvIgw3GRjex9YrX01ZSZk4Y09DM8Kor-xX15-k2V3-BMaQFwV92tK2F5Bq988BabsuxL-ivcWuFq7IOEiut0Wf6Zp_nsXt8h3BxxL6UOcsFtN7VW1taW_3vjTRCDrjFgP-xzapmqgKIjxmYFuz3aRI3-mT5cabQtt3aFo8QKe1FLY6mUx7wmOFCQKLixvRQlgPruedlxULmgtP4t18B_4lnV688v5CEk7yQ8FffhCKU6GS8y3pta3vc9BtQZRjmhtN0Pdf5NIp06QfHwAqUGh32NVlLhxJQFouxQEO-6ByJBhoXOWGjBBXhubNCg4vJYjiY2_XEvosJHibjl2a2GMbLlOPLubgF-saK0G7HDM3DTn2GBpodOPkq25NEYx3DJiqsA1OGG9wzSFZiqAe4z12iR2kqYUosy1caWS4iaNZ09P--ma4CeV7xM-ZRUcfjEfy2UUYLEBqLfwvAcW3v-0QVx-kXSpwRbqt5LGR1kRwrNpLAL1xPRWgFXWYmu3C-P9wVUlqm-Cp6JkWsbhdG259gyWEraZ5yO44S3vlxMRP-bdkNcfqoY-FcOfYGETYf1xP7kUBWz9JkGtj1kO_Tl_xWC4D9t-h3wjVoejAJ5zw1qDes44HZ3TJ3sKl8iplMM_u7c7ZmRTeLSwtCABrxx890b4Z-guKuoPNetpnJBbLjDCMHPqtojrQhgUSU7fZ4maxRWAKTR11e105Zw7zvi-lRmyp9tLG-g0z5Z4k8Ukt_tFPNFnhHYTUjyPU3w8dzPRxsit5XLvsQEtckk7ou4Tn9oQoKF6YdvO7v88sfOkUvWhjNNIBYjwBKUS8rUN0ZWH5abgljjlkCwRQz0dMbMdLtCTExnUuuSgIZb4-mTz4EYgko3kodKPD0ZCzXndQ-WTqNjHyzQocMvB_dd5LOKtIWneEPb5gP1tr4tZRl-FmdZpd1GH07locQbQba4tDxjKrK9AnukRX_Jv7VXJ7ApUBC9B42Hh25w6TdWcskkjhNVooLAh9sptoVYU4HXjnXJQmrbWPPV66aL1NbY8ad4W_QNkUB5cSXgaa6lLsA8EXIlW7gTvKWZTAu6KAd8Dqt6i8dR1cSwLe-O-O7qCrj77XaIfjL_5mBz8xuORG__TppDGcVYy6JcQwiTcDw6w0lWWHsCEL0GdxETParbTlXoWKiAFqEGYeCfUHiDS82JzPIo11cirDLdeElt7s9IAoxi0jlueK-3l87M16uzqXTqc4SHghTy2p-5qE511D6nHXnqGql06mAFyn0D_XzM4V00xyBBC3wO52Ru4E3NXrznNyvAiSVZaTC7iGRibKJ-pdkC94q6-q5qvkg7D5fheGDwfazgo1prCT4j2xROSOzfZsYAn228bB091eCJcukixfFITUDqlfkXg1PftereB9oOPVkVU6lHTBoOCVcP9fT8BjZwxWxRv-DYSntEVpGJP6ulG7IyIcRntL6FQ4ntK7R7rjHeMhBniA
-```
-
-
-See the section on [cosignatures](#cosignatures) for more details.
+The [signature fixtures](Test-Vectors.md#signature-fixtures) include a complete request and witness public key.
+The signed log URL, tree size and root must identify the same local head as the URL parameter.
+See [Cosignatures](#cosignatures) for the signed encoding.
 
 **Example Response**:
 
@@ -2758,8 +2820,8 @@ Each entry committed to the tree will consist of the following:
 2.  A ML-DSA-44 signature of the SHA-256 hash, created by the Public Key Directory server.
 3.  A SHA-256 hash of the Public Key Directory server's ML-DSA-44 public key.
 
-The Public Key Directory Server will maintain its own ML-DSA-44 keypair for this purpose. The Protocol Message that is
-hashed is the same subset of the message that was previously committed to the Transparency Log:
+The Public Key Directory Server will maintain its own ML-DSA-44 keypair for this purpose. The following example shows 
+the fields of an ordinary signed Protocol Message committed to the Transparency Log:
 
 ```json5
 {
@@ -2780,54 +2842,102 @@ hashed is the same subset of the message that was previously committed to the Tr
 }
 ```
 
-Note that `key-id` and `symmetric-keys` are deliberately excluded from the hashed message.
+Note that `key-id`, `symmetric-keys`, and outer HPKE padding are deliberately excluded from the hashed message.The 
+ordinary signed record **MUST** contain exactly the five fields illustrated above, serialized using `canonical_json`.
+
+For `Checkpoint`, omit `recent-merkle-root` as required by its signing construction. 
+
+For `RevokeKeyThirdParty`, the committed record is its actual two-field object (`action` and `revocation-token`), with
+no invented context, message map, or outer signature. The global context check does not apply to that minimal form.
+
+For version 1, let `message_hash = SHA256(canonical_json(record))`. The PKD signs these raw 32 bytes using ML-DSA-44
+with an empty ML-DSA context. Let `directory_key_hash = SHA256(raw_directory_public_key)`, without the algorithm
+prefix or base64url encoding. The entry bytes are the fixed-width concatenation
+`message_hash || directory_signature || directory_key_hash` (32 + 2420 + 32 = 2484 bytes).
+
+The Merkle leaf hash is `SHA256(0x00 || entry_bytes)`. Internal nodes are `SHA256(0x01 || left || right)`;
+the empty-tree root is `SHA256(b'')`. The all-zero `recent-merkle-root` sentinel for the first message is not an
+empty-tree root. This definition applies the CT tree hashing required by `tlog-tiles` to the complete entry.
+
+Every API object containing an `inclusion-proof` **MUST** additionally provide:
+
+| Field | Type | Meaning |
+|-------|------|---------|
+| `leaf-index` | string | Zero-based leaf index, as an unsigned base-10 integer |
+| `tree-size` | string | Number of leaves covered by this proof's `merkle-root`, as an unsigned base-10 integer |
+| `entry` | string | Unpadded base64url of the complete 2484-byte entry |
+
+Indices and sizes **MUST** have no leading zeroes except the value `"0"`, and **MUST** be in the range supported by
+`tlog-tiles` (at most `2^63 - 1`); a proof requires `0 <= leaf-index < tree-size`. The field `merkle-root` identifies
+the tree against which the proof is generated, not an arbitrary current root. Lookup entries **MUST** also include
+`record-root`, identifying the tree root immediately after insertion of the referenced enrollment or auxiliary-data
+record, so `api/history/view/:hash` can retrieve that record even when its proof covers a later tree.
+
+`api/history` **MUST** include `tree-size` for its advertised root, using the same integer encoding. Earlier 
+illustrative API examples omit this common proof metadata; implementations **MUST** include it.
+
+A directory serving a current key or auxiliary-data list **MUST** include top-level `merkle-root` and `tree-size` 
+identifying the single accepted prefix from which it derived the entire response, including an empty list. Each 
+inclusion proof in that list **MUST** cover this same head. The list contains exactly the active mappings for the
+requested Actor after processing that prefix, including moves and revocations. A listed item's `record-root` identifies
+the original enrollment even after a move. Its `entry` must match the canonical record at that location, and available
+plaintext must match that record's attribute commitments.
+
+An inclusion proof establishes historical membership. A witness cosignature authenticates the log head. Neither attests
+that a separate lookup response is complete or that an enrolled key remains active. Independent determination of the 
+active set depends on the readable state transitions through that head. A shredded gap that affects those transitions
+leaves the result unknown. These limits also apply to empty and 404 responses.
 
 #### Inclusion Proof Verification
 
-When the JSON REST API returns an `inclusion-proof` field, clients **SHOULD** verify the proof to ensure the Protocol
-Message is correctly included in the Merkle tree. The verification algorithm is as follows:
+The inclusion relation between an entry and a tree head is defined by the following algorithm.
 
 **Inputs**:
 
-* `leaf_hash`: SHA-256 hash of the Protocol Message (as described above)
-* `proof`: Array of intermediate node hashes (base64url-encoded)
-* `leaf_index`: The index of the leaf in the tree (0-indexed)
-* `tree_size`: Total number of leaves in the tree at the time of the Merkle root
-* `expected_root`: The Merkle root to verify against
+* `leaf_hash`: `SHA256(0x00 || entry_bytes)`, as described above, decoded to 32 bytes
+* `proof`: Array of intermediate node hashes, each decoded from unpadded base64url to exactly 32 bytes
+* `leaf_index`: The index of the leaf in the tree (0-indexed), parsed as an integer
+* `tree_size`: Total number of leaves in the tree at the time of the Merkle root, parsed as an integer
+* `expected_root`: The 32-byte root decoded after removing the `pkd-mr-v1:` prefix
 
 **Algorithm** (per [RFC 9162 §2.1.3](https://datatracker.ietf.org/doc/html/rfc9162#section-2.1.3)):
 
 ```python
 def verify_inclusion_proof(leaf_hash, proof, leaf_index, tree_size, expected_root):
-    if leaf_index >= tree_size:
+    if tree_size <= 0 or leaf_index < 0 or leaf_index >= tree_size:
+        return False
+    if len(leaf_hash) != 32 or len(expected_root) != 32:
         return False
 
     node = leaf_hash
     idx = leaf_index
-    size = tree_size
+    last = tree_size - 1
 
     for sibling in proof:
-        if size == 1:
-            return False  # Proof too long
+        if last == 0 or len(sibling) != 32:
+            return False  # Proof too long or malformed hash
 
-        if idx % 2 == 1 or idx + 1 == size:
+        if idx % 2 == 1 or idx == last:
             # Node is right child or only child at this level
-            node = sha256(0x01 || sibling || node)
+            node = sha256(b'\x01' + sibling + node)
+            # Collapse levels skipped by an unbalanced rightmost subtree.
+            while idx != 0 and idx % 2 == 0:
+                idx = idx // 2
+                last = last // 2
         else:
-            # Node is left child
-            node = sha256(0x01 || node || sibling)
+            node = sha256(b'\x01' + node + sibling)
 
         idx = idx // 2
-        size = (size + 1) // 2
+        last = last // 2
 
-    return node == expected_root and size == 1
+    return node == expected_root and last == 0
 ```
 
-The `0x01` prefix byte provides domain separation between leaf hashes and internal node hashes, preventing second
-preimage attacks on the tree structure.
+In this example, `sha256` returns the 32-byte digest, rather than a hash object. The `0x00` leaf prefix and `0x01`
+internal-node prefix provide domain separation, preventing second-preimage attacks on the tree structure.
 
-Clients that do not verify inclusion proofs lose the transparency guarantees of the system and **SHOULD** display a
-warning to users.
+In particular, a three-leaf tree's last leaf has a one-element proof containing the root of the first two leaves;
+the verifier **MUST** accept that valid proof without requiring a nonexistent second sibling.
 
 #### Witness Co-Signing
 
@@ -2846,8 +2956,8 @@ transparency log.
 * For production deployments, **three or more** independent witnesses are **RECOMMENDED** to provide meaningful
   protection against witness collusion (see [Witness Collusion](#witness-collusion-attacks)).
 * Witnesses **SHOULD** be operated by independent organizations with no shared operational control.
-* Clients **MAY** configure a minimum witness threshold for their own risk tolerance. A threshold of 2-of-N (where N ≥ 3)
-  provides reasonable protection while tolerating witness unavailability.
+* A 2-of-3 quorum includes an honest signer if at most one witness colludes. Two such quorums can still intersect
+  only at the colluding witness. See [Witness Collusion](#witness-collusion-attacks).
 
 To provide a mechanism for this requirement, PKDs are encouraged to send [`Checkpoint`](#checkpoint) Protocol Messages
 to their peers.
@@ -2865,7 +2975,8 @@ A cosignature will be formatted as a JSON string with the following fields:
 |----------------|---------------------------------------------------------------|
 | `!pkd-context` | Domain separation. Must be set to `fedi-e2ee-v1:cosignature`. |
 | `current-time` | [Current timestamp](#timestamps)                              |
-| `hostname`     | HTTP hostname for the PKD instance receiving the cosignature. |
+| `log-url`      | Canonical HTTPS URL identifying this directory's log.         |
+| `tree-size`    | Decimal prefix length, using the inclusion-proof encoding.     |
 | `merkle-root`  | Root of the Merkle Tree being validated                       |
 | `signature`    | Signature. See below.                                         |
 
@@ -2878,8 +2989,10 @@ def cosign(secret_key, payload):
         payload['!pkd-context'],
         b'current-time',
         payload['current-time'],
-        b'hostname',
-        payload['hostname'],
+        b'log-url',
+        payload['log-url'],
+        b'tree-size',
+        payload['tree-size'],
         b'merkle-root',
         payload['merkle-root'],
     ])
@@ -2890,26 +3003,28 @@ def cosign(secret_key, payload):
 That is to say, we pre-auth encode the key, followed by the value, for each of the following payload array indices:
 1. `!pkd-context`
 2. `current-time`
-3. `hostname`
-4. `merkle-root`
+3. `log-url`
+4. `tree-size`
+5. `merkle-root`
 
 This encoded value is then signed with ML-DSA-44 (for version 1). The signature is then stored in the payload, and the
 whole shebang is JSON-encoded.
 
 ##### Verifying a Cosignature
 
-To verify a witness cosignature, the following validation steps **MUST** be performed.
+A PKD accepting a submitted witness cosignature **MUST** perform the following checks.
 
 1. Determine which public key to use, based on metadata about who the witness is. 
 2. Decode the JSON string into an array or map.
-3. Verify all the following keys are set: `!pkd-context`, `current-time`, `hostname`, `merkle-root`, `signature`.
+3. Verify all the following keys are set: `!pkd-context`, `current-time`, `log-url`, `tree-size`, `merkle-root`,
+   `signature`.
 4. Verify that `!pkd-context` matches the required value.
-5. Verify that `hostname` matches the hostname for the PKD instance receiving the signature.
+5. Verify that `log-url` equals the canonical URL of this log, `tree-size` is a canonical in-range decimal string,
+   and the local root after exactly that many entries equals both `merkle-root` and the root in the request URL.
 6. Recreate the `preAuthEncode()` of the provided payload.
 7. Verify that the signature is valid for the output of step 6 and the witness' public key.
 
-If you reach step 7 and the signature is valid, the cosignature should be registered with the Merkle Tree leaf node
-associated with the `merkle-root`.
+Register the valid cosignature against that log URL, tree size and root.
 
 ### Auxiliary Data Extensions
 
@@ -2943,8 +3058,7 @@ The encryption process is described in [Encryption of Protocol Messages](#protoc
 
 The decryption process is described in [Decryption of Protocol Messages](#protocol-message-decryption).
 
-The Public Key Directory chooses the cipher suite used for HPKE. Any currently acceptable HPKE algorithm **MAY** be used
-if the client and server both support it.
+The Public Key Directory chooses the cipher suite used for HPKE from the post-quantum suites supported by both parties.
 
 For the current version of the protocol, clients and servers **MUST** support the
 [X-Wing](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/), HKDF-SHA256, ChaCha20Poly1305
@@ -2970,36 +3084,34 @@ probability of approximately 2^-85.3. The AES-CTR nonce is derived alongside the
 Ciphertexts and keys are expected to be [base64url](https://datatracker.ietf.org/doc/html/rfc4648#section-5)-encoded.
 
 We also include a commitment of the plaintext, which is also covered by the ciphertext's authentication tag. This uses
-domain-separated HMAC to calculate a salt, which is then used to calculate an Argon2id KDF output of the plaintext.
-We use Argon2id to make brute-force attacks impractical.
+a domain-separated SHA-512 hash to derive the salt for Argon2id.
+
+Each candidate plaintext incurs one Argon2id calculation.
 
 #### Recent Merkle Root Included in Plaintext Commitments
 
 We additionally include the Merkle root of a recent accepted Protocol Message when calculating this commitment. Which 
 root is selected **MUST** be stored alongside the ciphertext. By "recent", we strictly mean the following:
 
-1. Clients are **RECOMMENDED** to use the Merkle root of the most recent Protocol Message.
-2. If there are N accepted messages in the ledger, the selected Merkle root **SHOULD** be no more than 
-   $2 log_{2}(N)^{2}$ messages old (rounded up to the nearest whole number). Public Key Directories **MUST NOT** reject
-   messages newer than this threshold on basis of staleness.
-3. To tolerate large transaction volumes in a short window of time, the chosen Merkle root **MUST** be at least in the 
-   most recent N/2 messages (for N currently accepted Protocol Messages), rounded down. Public Key Directories **MAY** 
-   reject these messages due to staleness, especially if the Directory isn't experiencing significant throughput, or if 
-   an Actor submits multiple Protocol Messages tied to a Merkle root too old to satisfy rule 2.
+Let `N` be the number of accepted entries immediately before admission. For `N > 0`, a candidate must be the root after 
+a nonempty prefix of length `S`, where `1 <= S <= N`. Its age is `N - S`. The maximum permitted age is `H = floor(N / 2)`.
+The guaranteed window has maximum age `G = min(H, ceil((log2 N)^2))`. Boundaries are inclusive.
 
-For example: When attempting to insert the 1,000,001th record, this means there are currently 1,000,000 accepted
-Protocol Messages stored in the Public Key Database. The 1,000,000th record is preferred (by rule 1 above).
+* Age 0 through G: the PKD **MUST NOT** reject on age grounds.
+* Age greater than G through H: the PKD **MAY** reject on age grounds.
+* Age greater than H or a root absent from this log: the PKD **MUST** reject.
 
-However, any message after 999,602 would be considered acceptable. Arithmetically, log_2(1,000,000) squared is 397.26.
-We round up to a tolerance window of 398. 1,000,000 minus 398 is 999,602. So any record's Merkle root corresponding to
-a message index in that range is acceptable to use by rule 2.
+At size 1 only the current root qualifies. At size 16, G and H both equal 8, so sizes 8 through 16 qualify and size 7
+is stale.
 
-However, if there is an enormous spike in traffic, Public Key Directories **MAY** tolerate as far back as 500,000,
-provided no two Protocol Messages from the same actor reuse the same "recent" Merkle root.
+For example, when the PKD is about to insert its 1,000,001st record, the log already has 1,000,000 entries.
+The square of log₂(1,000,000) is approximately 397.27, so rounding up gives a guaranteed window of 398.
+The root at size 999,602 is exactly 398 entries old and qualifies. A directory experiencing a spike in traffic
+may also accept older roots through size 500,000. Size 999,601 is discretionary, and size 499,999 is stale.
 
-For the first message in a PKD, the "recent" Merkle root **MUST** be set to the encoding of a sequence of `0x00` 
-bytes equal in length to the hash function being used. For SHA-256, this encodes to 
-`pkd-mr-v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA`.
+For `N = 0` the only valid ordinary `recent-merkle-root` is the 32-zero-byte sentinel
+`pkd-mr-v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA`. A Checkpoint referencing an empty directory
+uses its actual empty-tree root. The sentinel never identifies a tree head.
 
 ### Algorithm Suite Versions
 
@@ -3146,7 +3258,16 @@ HPKE cipher suites consists of the following information:
 * KDF algorithm
 * AEAD algorithm
 
+PKD implementations **MUST** use a post-quantum KEM or a post-quantum hybrid KEM for all HPKE operations.
+They **MUST NOT** advertise, accept, or fall back to a suite with a classical-only KEM. If the parties have no
+supported post-quantum suite in common, the operation fails.
+
 This table includes some example HPKE cipher suites. This list is not exhaustive.
+
+For the mandatory suite, the exact wire identifier is `X-Wing, HKDF-SHA256, ChaCha20Poly1305`, as shown in the
+server-public-key response. `MLKEM768-X25519` in the table names the same X-Wing KEM. Implementations **MUST NOT**
+interpret it as a different concatenation or combiner. A server advertising another suite **MUST** provide an
+unambiguous identifier and the corresponding HPKE KEM, KDF, and AEAD definitions.
 
 | Cipher Suite                                              | Remarks                                         |
 |-----------------------------------------------------------|-------------------------------------------------|
@@ -3154,8 +3275,6 @@ This table includes some example HPKE cipher suites. This list is not exhaustive
 | MLKEM768-X25519, HKDF-SHA256, AES-256-GCM                 | Post-quantum secure                             |
 | ML-KEM-768, HKDF-SHA256, ChaCha20Poly1305                 | Post-quantum secure                             |
 | ML-KEM-768, HKDF-SHA256, AES-128-GCM                      | Post-quantum secure                             |
-| DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20Poly1305 |                                                 |
-| DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM      |                                                 |
 
 ## Client-Side Behavior
 
@@ -3211,8 +3330,8 @@ Instance Clients, therefore, are only required to implement the
 
 ### Wire Format for Protocol Messages
 
-Regardless of where a Protocol Message originates (or whether HPKE encryption is used), it will end up being serialized
-as a JSON message and passed to the Inbox via ActivityPub, as a Direct Message.
+For delivery via ActivityPub, the Protocol Message wrapper is serialized as a JSON string and passed to the Inbox
+as a Direct Message.
 
 These formatted JSON strings will be embedded as the `content` field in an ActivityStream `object`.
 
@@ -3252,7 +3371,9 @@ HPKE-encrypted Protocol Messages will be formatted as follows:
   "!pkd-context": "fedi-e2ee:v1-encrypted-message",
   /* Actor ID that issued the request (used for validating HTTP signatures): */
   "actor": "https://example/user/alice",
-  /* HPKE-encrypted ciphertext with "hpke:" prefix: */
+  "hpke-key-id": "base64url-server-key-identifier",
+  "hpke-ciphersuite": "X-Wing, HKDF-SHA256, ChaCha20Poly1305",
+  /* HPKE enc || ct with "hpke:" prefix: */
   "encrypted-message": "hpke:base64urlgoeshere"
 }
 ```
@@ -3348,13 +3469,9 @@ incumbent designs or protocols (i.e., the PGP ecosystem and its Web Of Trust mod
 
 ### Encryption of Protocol Message Attributes
 
-The main security consideration of encrypted message attributes (i.e., Actor ID) is to ensure that the contents are 
-indistinguishable from random once the key has been securely erased. Beyond that, it only exists for compliance, not
-security.
-
-Thus, without the key, it should be computationally infeasible to recover the plaintext attribute. With this security
-guarantee in place, so long as all parties honor the request of the key to be erased in response to a "right to be
-forgotten" request, the plaintext is effectively deleted.
+Erasing an attribute key removes a means of decryption. The public commitment remains a test for candidate plaintexts, 
+including low-entropy or already known Actor IDs. Each guess incurs the Argon2id cost for that record. Key erasure 
+cannot make a previously disclosed or readily guessed value unknowable.
 
 This allows operators to store these fields and honor such requests without having to violate the integrity of the
 underlying transparency log when a legal request comes in.
@@ -3395,16 +3512,15 @@ Fediverse instance. Once they have opted out, the only way to undo opting out is
 compromised identity key. Every time one is issued, the community should pay close attention to the Actor affected by 
 it.
 
-If a third party issues a `RevokeKeyThirdParty` with a valid revocation token for a fireproof user's only valid public 
-key, the system **MUST** prioritize handling the key compromise as a higher priority. This means that `Fireproof` is 
-ignored in this edge case.
+The PKD **MUST** honor a valid token even when it revokes a Fireproof Actor's only active key. The Actor retains
+Fireproof status.
 
 ### Minimal Trust of Instance Operators
 
 A malicious operator of your Fediverse server can do the following:
 
-1. Issue an `AddKey` protocol message for any Actor that doesn't currently have a Public Key registered to the PKD.
-2. Issue a `BurnDown` protocol message for any Actor that has not previously issued a `Fireproof` message.
+1. Issue an `AddKey` protocol message for any Actor on that instance that is eligible for self-signed enrollment and has no active keys.
+2. Issue a `BurnDown` protocol message for any Actor on that instance that is not currently Fireproof, if the PKD supports `BurnDown`.
 
 The first capability is necessary in order to bootstrap trust on first use. These messages must be signed by your
 server to ensure that the first public key you register has come from your Fediverse server. However, a malicious admin
@@ -3501,6 +3617,15 @@ The outermost layer (ActivityPub, HTTP Message Signatures via RFC 9421) exists s
 between a Fediverse instance and the Public Key Directory server. This asserts that the Protocol Message being passed to
 the Directory has come from an authenticated user to the instance. This signature is not stored or committed to the 
 Transparency Log.
+
+Consequently, the current log format does not let a later witness independently validate instance authorization of
+an initial enrollment, migration destination, or BurnDown. The PKD's entry signature attests that the PKD accepted
+the request; it does not prove that the instance supplied a valid HTTP signature. Witness state replay necessarily
+trusts that acceptance decision for these operations. A malicious PKD can fabricate such an acceptance without
+leaving independently verifiable instance authorization in the log. Checkpoints and cosignatures do not restore
+discarded evidence. Removing this trust assumption requires a separately specified, logged authorization-evidence
+format, including historical signing-key validation. TOTP management is off-log and BurnDown records omit the OTP.
+Replay must also trust the PKD's contemporaneous TOTP check.
 
 In the middle layer, you have the Protocol Message Signatures. These are generated client-side by the end users. The
 signed bundles are then HPKE-encrypted to the Directory's encapsulation key. This ciphertext is then passed to the 
