@@ -217,7 +217,10 @@ As a side note, we don't consider companies as people.
 We want to build a system that solves key management for people, nothing less and nothing more.
 There are many ways to solves this problem and many existing solutions which could become part of our solution.
 But we want to take the opportunity to focus on security and verifiability.
-This means if we have the choice we will not take an existing solution, when this solution leads to an unwarranted increase in complexity or a security compromise. Even if this solution is an established standard and used by everyone else.
+
+This means if we have the choice we will not take an existing solution, when this solution leads to an unwarranted 
+increase in complexity or a security compromise. Even if this solution is an established standard and used by everyone 
+else.
 
 ## Documents In Scope
 
@@ -233,7 +236,8 @@ This means if we have the choice we will not take an existing solution, when thi
   6. [Cryptography Protocols](Specification.md#cryptography-protocols)
   7. [Security Considerations](Specification.md#security-considerations)
 * [Test Vectors](Test-Vectors.md)
-  \- This document will contain test vectors for the protocols used in the Public Key Directory.
+  \- Test vectors for PKD protocol actions, signatures, and Merkle inclusion proofs, with instructions for regenerating
+  and verifying them.
 
 ## Reference Implementation
 
