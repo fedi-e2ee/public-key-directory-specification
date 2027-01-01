@@ -9,6 +9,6 @@ jobs:
   enforce:
     runs-on: ubuntu-latest
     steps:
-      - uses: soatok/nopilot@392cfddb934b02ba36322ca75bc1229af1c88c943e477769ca523f2eb6835bb0 #v1
+      - uses: soatok/nopilot@53434cbb2ccf89649a906923ce7f8cb7069ec6c339423d9abd8b53c5def9de48 #v1
         with:
           mode: close # fail
