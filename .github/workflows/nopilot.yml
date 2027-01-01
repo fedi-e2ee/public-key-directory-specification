@@ -1,0 +1,14 @@
+on:
+  pull_request_target:
+    types: [opened, reopened, review_requested]
+
+permissions:
+  pull-requests: write # needed for close mode below
+
+jobs:
+  enforce:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: soatok/nopilot@392cfddb934b02ba36322ca75bc1229af1c88c943e477769ca523f2eb6835bb0 #v1
+        with:
+          mode: close # fail
